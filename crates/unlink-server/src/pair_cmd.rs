@@ -110,6 +110,9 @@ struct Context {
     rx: mpsc::Receiver<NetEvent>,
     trust: TrustStore,
     trusted: Option<[u8; 32]>,
+    /// Set when the headset presented a different certificate than the stored one: the next
+    /// attempt asks for the on-screen code instead of confirming automatically.
+    relaxed: std::sync::atomic::AtomicBool,
     identity_key: Vec<u8>,
     video: Option<Source>,
     fps: u32,
@@ -260,7 +263,8 @@ fn serve_all(mode: Mode, opts: &SessionArgs, out: &mut impl Write) -> Result<u8,
         })
         .map_err(|e| format!("cannot install the interrupt handler: {e}"))?;
     }
-    if mode == Mode::Pair {
+    {
+        // Also in run mode: a changed headset certificate falls back to the code check.
         let tx = tx.clone();
         std::thread::spawn(move || {
             for line in std::io::stdin().lock().lines().map_while(Result::ok) {
@@ -290,6 +294,7 @@ fn serve_all(mode: Mode, opts: &SessionArgs, out: &mut impl Write) -> Result<u8,
         rx,
         trust,
         trusted,
+        relaxed: std::sync::atomic::AtomicBool::new(false),
         identity_key,
         video,
         fps: opts.fps,
@@ -355,6 +360,7 @@ fn wait_unless_cancelled(rx: &mpsc::Receiver<NetEvent>, ms: u64) -> bool {
 fn attempt(ctx: &Context, mode: Mode, out: &mut impl Write) -> Result<Attempt, String> {
     let listener = ctx.listener.try_clone().map_err(|e| e.to_string())?;
     let launch_listener = ctx.launch_listener.try_clone().map_err(|e| e.to_string())?;
+    let relaxed = ctx.relaxed.load(std::sync::atomic::Ordering::Relaxed);
     let make = |now_ms: u64| {
         let identity = crate::identity::from_key(&ctx.identity_key, now_unix())
             .expect("key was validated above");
@@ -367,7 +373,7 @@ fn attempt(ctx: &Context, mode: Mode, out: &mut impl Write) -> Result<Attempt, S
                     getrandom::fill(&mut v).expect("system randomness");
                     Secret64(v)
                 },
-                trusted_fingerprint: ctx.trusted,
+                trusted_fingerprint: if relaxed { None } else { ctx.trusted },
                 launch_port: ctx.launch_bound,
                 timeouts: Timeouts::default(),
                 tls_timeout_ms: 15_000,
@@ -387,7 +393,7 @@ fn attempt(ctx: &Context, mode: Mode, out: &mut impl Write) -> Result<Attempt, S
                 "Headset sent its invitation (session type {session_type})."
             );
         }
-        Notice::ShowCode(code) if mode == Mode::Run => {
+        Notice::ShowCode(code) if mode == Mode::Run && !relaxed => {
             // The headset's certificate already matched the stored trust record, so the code
             // check (which guards against an unknown party) adds nothing here.
             let _ = writeln!(
@@ -411,10 +417,15 @@ fn attempt(ctx: &Context, mode: Mode, out: &mut impl Write) -> Result<Attempt, S
     match result.map_err(|e| format!("listener failed: {e}"))? {
         (Outcome::Paired(p), held) => {
             let record = TrustRecord::from_outcome(&p, now_unix() as u64);
-            if mode == Mode::Pair {
+            if mode == Mode::Pair || relaxed {
                 crate::trust::SecretStore::save(&ctx.trust, &record)
                     .map_err(|e| format!("paired, but the trust record could not be saved: {e}"))?;
-                let _ = writeln!(out, "Paired. Headset id {}.", record.short_fingerprint());
+                let what = if mode == Mode::Pair {
+                    "Paired"
+                } else {
+                    "Confirmed by code; stored pairing updated"
+                };
+                let _ = writeln!(out, "{what}. Headset id {}.", record.short_fingerprint());
             } else {
                 let _ = writeln!(
                     out,
@@ -462,9 +473,15 @@ fn attempt(ctx: &Context, mode: Mode, out: &mut impl Write) -> Result<Attempt, S
             })
         }
         (Outcome::Failed(f), _) => Ok(match f {
-            DriverFailure::Pairing(PairFailure::CertificateMismatch) => Attempt::Fatal(
-                "the headset's certificate no longer matches the stored pairing. If you reset the headset, run `unlink forget` and pair again; if you did not, treat this as unexpected and do not pair.".into(),
-            ),
+            DriverFailure::Pairing(PairFailure::CertificateMismatch) => {
+                // The headset does not keep one certificate across connections, so a different
+                // one is not proof of a different device. Fall back to the code check.
+                ctx.relaxed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                Attempt::Failed(
+                    "the headset's certificate differs from the stored pairing. Trying again; confirm the code on this PC if it matches the headset, and say no if you did not expect this.".into(),
+                )
+            }
             other => Attempt::Failed(other.guidance()),
         }),
         (Outcome::Cancelled, _) => {
