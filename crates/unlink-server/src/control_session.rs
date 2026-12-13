@@ -1154,7 +1154,7 @@ mod tests {
     fn pose_message(seq: u32, time_ns: i64) -> Vec<u8> {
         let mut w = [0u64; 32];
         w[0] = (18u64 << 32) | (2u64 << 48);
-        w[20] = (11u64 << 32); // pointer 1: struct of 11 data words at word 21
+        w[20] = 11u64 << 32; // pointer 1: struct of 11 data words at word 21
         let mut pose = [0u8; 88];
         pose[60..64].copy_from_slice(&1.0f32.to_le_bytes());
         pose[80..88].copy_from_slice(&time_ns.to_le_bytes());
