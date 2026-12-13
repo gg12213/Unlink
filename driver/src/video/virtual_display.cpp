@@ -1,5 +1,6 @@
 #include "video/virtual_display.h"
 
+#include <cstdio>
 #include <cstring>
 
 namespace ulnk::video {
@@ -124,6 +125,40 @@ void VirtualDisplay::Present(const vr::PresentInfo_t* info, uint32_t info_size) 
     ++copied_;
 }
 
+// Diagnostic, every few seconds: how flat is the picture SteamVR hands over? A blank backbuffer
+// and a bad colour conversion look the same on the headset, this tells them apart.
+void VirtualDisplay::probe_picture(const Slot& slot) {
+    D3D11_TEXTURE2D_DESC desc = slot.desc;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+    Com<ID3D11Texture2D> staging;
+    if (FAILED(device_->CreateTexture2D(&desc, nullptr, &staging))) return;
+    context_->CopyResource(staging.Get(), slot.texture.Get());
+    D3D11_MAPPED_SUBRESOURCE map{};
+    if (FAILED(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map))) return;
+    unsigned long long sum[3] = {0, 0, 0};
+    unsigned lo = 255, hi = 0, n = 0;
+    for (uint32_t y = 0; y < desc.Height; y += 16) {
+        const uint8_t* row = static_cast<const uint8_t*>(map.pData) + size_t(y) * map.RowPitch;
+        for (uint32_t x = 0; x < desc.Width; x += 16) {
+            const uint8_t* p = row + size_t(x) * 4;
+            for (int c = 0; c < 3; ++c) sum[c] += p[c];
+            const unsigned v = (p[0] + p[1] + p[2]) / 3;
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+            ++n;
+        }
+    }
+    context_->Unmap(staging.Get(), 0);
+    if (!n || !log_) return;
+    char line[160];
+    std::snprintf(line, sizeof(line), "Unlink picture probe: mean bytes %llu,%llu,%llu min=%u max=%u (format %u)",
+                  sum[0] / n, sum[1] / n, sum[2] / n, lo, hi, unsigned(desc.Format));
+    log_(line);
+}
+
 bool VirtualDisplay::ensure_encoder(const D3D11_TEXTURE2D_DESC& desc) {
     if (encoder_ && encoder_w_ == desc.Width && encoder_h_ == desc.Height) return true;
     if (encoder_tried_ && encoder_w_ == desc.Width && encoder_h_ == desc.Height) return false;
@@ -174,6 +209,10 @@ void VirtualDisplay::worker() {
             continue;
         }
         if (link_.take_keyframe_request()) need_keyframe_ = true;
+        if (now_ns() - last_probe_ns_ > 5000000000ULL) {
+            last_probe_ns_ = now_ns();
+            probe_picture(*slot);
+        }
         if (link_.connected() && ensure_encoder(slot->desc)) {
             if (!config_sent_) {
                 link::StreamConfigMsg config;

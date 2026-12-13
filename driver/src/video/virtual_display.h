@@ -81,6 +81,8 @@ private:
     uint32_t encoder_w_ = 0, encoder_h_ = 0;
     bool config_sent_ = false;
     bool need_keyframe_ = true;
+    uint64_t last_probe_ns_ = 0;
+    void probe_picture(const Slot& slot);
 
     LARGE_INTEGER frequency_{};
     HANDLE pace_timer_ = nullptr;
