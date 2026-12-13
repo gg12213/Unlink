@@ -25,7 +25,7 @@ Known gaps:
 - SteamVR does not say which head pose a `Present()` used; the driver echoes the newest pose it
   published. Measure on hardware.
 - Display geometry (resolution, field of view, no distortion) is a placeholder, not calibrated.
-- Haptics are forwarded to the server, which does not yet send them to the headset.
+- Haptics are forwarded to the server, which sends them to the headset (topic 0x07, newest request per hand, then a stop after the duration). Not yet tried on a headset with this code; legacy SteamVR pulses (zero amplitude in the prototype) may not vibrate.
 - The Meta button is intentionally not exposed to SteamVR; the left menu button is a candidate
   bit that has not been confirmed on hardware.
 - Windows only. A Linux driver (VA-API, Vulkan capture) is future work.

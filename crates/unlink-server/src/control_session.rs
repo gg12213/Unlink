@@ -210,6 +210,8 @@ pub struct Media {
     pub fps: u32,
     /// Display refresh rate announced to the headset in the raw `OK` (72, 80, 90 or 120).
     pub refresh_hz: u32,
+    /// Vibration requests to forward to the headset's controllers.
+    pub haptics: Option<HapticSource>,
     /// Also play the diagnostic tone.
     pub tone: bool,
 }
@@ -241,6 +243,26 @@ impl Picture {
             pose: None,
             size: None,
         }
+    }
+}
+
+/// One vibration request from the SteamVR driver.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HapticEvent {
+    /// 0 = left hand, 1 = right.
+    pub hand: u8,
+    /// How long to vibrate; the session sends a stop after it. 0 means until the next event.
+    pub duration_s: f32,
+    pub frequency_hz: f32,
+    pub amplitude: f32,
+}
+
+/// Where haptic requests come from (polled; `None` when there are none).
+pub struct HapticSource(pub Box<dyn FnMut() -> Option<HapticEvent> + Send>);
+
+impl std::fmt::Debug for HapticSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HapticSource")
     }
 }
 
@@ -293,6 +315,10 @@ pub struct ControlSession {
     pending_echo: Option<(u32, i64)>,
     media_key: Option<SliceKey>,
     refresh_hz: u32,
+    haptic_source: Option<HapticSource>,
+    haptic_seq: u32,
+    /// Stops to send: `(due, hand)`.
+    haptic_stops: Vec<(u64, u8)>,
     /// The picture sent next (and repeated until the source supplies a newer one).
     current: Option<Image>,
     current_pose: Option<unlink_proto::tracking::Pose>,
@@ -353,6 +379,9 @@ impl ControlSession {
             pending_echo: None,
             media_key: None,
             refresh_hz: 72,
+            haptic_source: None,
+            haptic_seq: 0,
+            haptic_stops: Vec::new(),
             current: None,
             current_pose: None,
             current_size: None,
@@ -396,6 +425,7 @@ impl ControlSession {
         s.frame_interval_ns = 1_000_000_000 / u64::from(media.fps.clamp(1, 240));
         s.tone = media.tone;
         s.refresh_hz = media.refresh_hz;
+        s.haptic_source = media.haptics;
         s
     }
 
@@ -495,6 +525,7 @@ impl ControlSession {
         self.maybe_emit_tracking(now, &mut out);
         self.drive_video(now, &mut out);
         self.drive_audio(now, &mut out);
+        self.drive_haptics(now, &mut out);
         out
     }
 
@@ -616,6 +647,7 @@ impl ControlSession {
         } else {
             self.drive_video(now, &mut out);
             self.drive_audio(now, &mut out);
+            self.drive_haptics(now, &mut out);
         }
         out
     }
@@ -804,6 +836,55 @@ impl ControlSession {
     /// Send the image when it is due and the clock offset is known, then the mesh, then keep
     /// repeating video-only frames at a fixed rate. The first frames name no mesh; later ones name
     /// [`media::MESH_ID`] (the sequence the prototype used before the headset showed a picture).
+    /// Send queued vibration requests (the newest per hand) and the stops that fell due.
+    fn drive_haptics(&mut self, now: u64, out: &mut Output) {
+        use unlink_proto::haptics::{self, Hand};
+        let (true, Some(offset)) = (self.ripc_confirmed, self.clock_offset()) else {
+            return;
+        };
+        let mut latest: [Option<HapticEvent>; 2] = [None, None];
+        if let Some(source) = self.haptic_source.as_mut() {
+            for _ in 0..64 {
+                match (source.0)() {
+                    Some(e) if e.hand < 2 => latest[usize::from(e.hand)] = Some(e),
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        }
+        let mut sends: Vec<(u8, f32, f32)> = Vec::new();
+        for (hand, event) in latest.iter().enumerate() {
+            let Some(e) = event else { continue };
+            self.haptic_stops.retain(|(_, h)| usize::from(*h) != hand);
+            sends.push((hand as u8, e.frequency_hz, e.amplitude));
+            if e.amplitude > 0.0 && e.duration_s > 0.0 {
+                let due = now.saturating_add((f64::from(e.duration_s.min(30.0)) * 1e9) as u64);
+                self.haptic_stops.push((due, hand as u8));
+            }
+        }
+        let mut i = 0;
+        while i < self.haptic_stops.len() {
+            if self.haptic_stops[i].0 <= now {
+                sends.push((self.haptic_stops.remove(i).1, 0.0, 0.0));
+            } else {
+                i += 1;
+            }
+        }
+        let stamp = (now as i64).saturating_add(offset).max(0) as u64;
+        for (hand, frequency, amplitude) in sends {
+            let hand = if hand == 0 { Hand::Left } else { Hand::Right };
+            let amplitude = amplitude.clamp(0.0, 1.0);
+            if let Ok(frames) =
+                haptics::simple_frames(self.haptic_seq, stamp, hand, frequency.max(0.0), amplitude)
+            {
+                for f in &frames {
+                    out.to_peer.extend(f.encode());
+                }
+                self.haptic_seq = self.haptic_seq.wrapping_add(2);
+            }
+        }
+    }
+
     /// Send due 10 ms tone blocks. A stall longer than 100 ms restarts the schedule instead of
     /// bursting, so playback never receives a pile of old blocks.
     fn drive_audio(&mut self, now: u64, out: &mut Output) {
@@ -1593,6 +1674,7 @@ mod tests {
             video: Video::Live(source),
             fps: 30,
             refresh_hz: 72,
+            haptics: None,
             tone: false,
         });
         let sent = handshake(&mut s);
@@ -1637,6 +1719,7 @@ mod tests {
             video: Video::Live(source),
             fps: 30,
             refresh_hz: 72,
+            haptics: None,
             tone: false,
         });
         let sent = handshake(&mut s);
@@ -1687,6 +1770,7 @@ mod tests {
             video: Video::Stream(source),
             fps: 30,
             refresh_hz: 72,
+            haptics: None,
             tone: false,
         });
         let sent = handshake(&mut s);
@@ -1761,6 +1845,97 @@ mod tests {
         assert!(
             !s.tick(3061 * MS).notices.contains(&Notice::ToneStarted),
             "announced once"
+        );
+    }
+
+    /// `(hand code, amplitude)` of every haptic message in `bytes` (the second frame of each).
+    fn haptic_messages(bytes: &[u8]) -> Vec<(u16, f32)> {
+        topic_frames(bytes)
+            .iter()
+            .filter(|f| f.header.channel == 7 && f.payload.len() == 44)
+            .map(|f| {
+                let hand = u16::from_le_bytes(f.payload[20..22].try_into().unwrap());
+                let amp = f32::from_le_bytes(f.payload[28..32].try_into().unwrap());
+                (hand, amp)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn haptic_requests_reach_the_headset_with_a_stop_after_their_duration() {
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let source = {
+            let q = std::sync::Arc::clone(&queue);
+            Box::new(move || q.lock().unwrap().pop_front())
+        };
+        let mut s = ControlSession::new(Timeouts::default(), 0).with_media(Media {
+            key: media::media_key(&[0u8; 64]),
+            video: Video::None,
+            fps: 30,
+            refresh_hz: 72,
+            haptics: Some(HapticSource(source)),
+            tone: false,
+        });
+        started_session(&mut s);
+        assert!(
+            haptic_messages(&s.tick(100 * MS).to_peer).is_empty(),
+            "nothing asked"
+        );
+        {
+            let mut q = queue.lock().unwrap();
+            q.push_back(HapticEvent {
+                hand: 1,
+                duration_s: 0.5,
+                frequency_hz: 120.0,
+                amplitude: 0.8,
+            });
+            q.push_back(HapticEvent {
+                hand: 0,
+                duration_s: 0.0,
+                frequency_hz: 80.0,
+                amplitude: 0.3,
+            });
+            q.push_back(HapticEvent {
+                hand: 1,
+                duration_s: 0.5,
+                frequency_hz: 120.0,
+                amplitude: 0.6,
+            });
+        }
+        let m = haptic_messages(&s.tick(200 * MS).to_peer);
+        assert_eq!(m, [(1, 0.3), (2, 0.6)], "the newest per hand, left first");
+        assert!(
+            haptic_messages(&s.tick(500 * MS).to_peer).is_empty(),
+            "still vibrating"
+        );
+        let m = haptic_messages(&s.tick(701 * MS).to_peer);
+        assert_eq!(
+            m,
+            [(2, 0.0)],
+            "a stop for the timed one, none for the open-ended one"
+        );
+        assert!(
+            haptic_messages(&s.tick(900 * MS).to_peer).is_empty(),
+            "stopped once"
+        );
+        // A new event for a hand cancels its pending stop.
+        queue.lock().unwrap().push_back(HapticEvent {
+            hand: 0,
+            duration_s: 1.0,
+            frequency_hz: 1.0,
+            amplitude: 1.0,
+        });
+        s.tick(1000 * MS);
+        queue.lock().unwrap().push_back(HapticEvent {
+            hand: 0,
+            duration_s: 0.0,
+            frequency_hz: 0.0,
+            amplitude: 0.0,
+        });
+        assert_eq!(haptic_messages(&s.tick(1100 * MS).to_peer), [(1, 0.0)]);
+        assert!(
+            haptic_messages(&s.tick(2100 * MS).to_peer).is_empty(),
+            "the old stop was cancelled"
         );
     }
 

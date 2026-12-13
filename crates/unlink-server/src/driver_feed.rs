@@ -19,7 +19,7 @@ use unlink_proto::driver_link::{LinkState, Message, Pose, StreamConfig};
 use unlink_proto::media::Image;
 use unlink_proto::tracking;
 
-use crate::control_session::{Notice, Picture, Stage};
+use crate::control_session::{HapticEvent, Notice, Picture, Stage};
 use crate::driver_link_io::{DriverLink, LinkEvent};
 
 /// Pictures buffered between the driver and the session before the stream is reset.
@@ -39,6 +39,7 @@ pub struct DriverFeed {
     state: Arc<Mutex<LinkState>>,
     stop: Arc<AtomicBool>,
     haptics: Arc<AtomicU64>,
+    haptic_queue: Arc<Mutex<VecDeque<HapticEvent>>>,
     pump: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -51,8 +52,9 @@ impl DriverFeed {
         let state = Arc::new(Mutex::new(LinkState::Idle));
         let stop = Arc::new(AtomicBool::new(false));
         let haptics = Arc::new(AtomicU64::new(0));
+        let haptic_queue = Arc::new(Mutex::new(VecDeque::new()));
         let pump = {
-            let (link, queue, need_key, config, state, stop, haptics) = (
+            let (link, queue, need_key, config, state, stop, haptics, haptic_queue) = (
                 Arc::clone(&link),
                 Arc::clone(&queue),
                 Arc::clone(&need_key),
@@ -60,6 +62,7 @@ impl DriverFeed {
                 Arc::clone(&state),
                 Arc::clone(&stop),
                 Arc::clone(&haptics),
+                Arc::clone(&haptic_queue),
             );
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
@@ -115,8 +118,18 @@ impl DriverFeed {
                                 link.send(Message::KeyframeRequest);
                             }
                         }
-                        LinkEvent::Haptic(_) => {
+                        LinkEvent::Haptic(h) => {
                             haptics.fetch_add(1, Ordering::Relaxed);
+                            let mut q = lock(&haptic_queue);
+                            if q.len() >= 64 {
+                                q.pop_front();
+                            }
+                            q.push_back(HapticEvent {
+                                hand: h.device,
+                                duration_s: h.duration_s,
+                                frequency_hz: h.frequency_hz,
+                                amplitude: h.amplitude,
+                            });
                         }
                         LinkEvent::Disconnected => {
                             lock(&queue).clear();
@@ -134,6 +147,7 @@ impl DriverFeed {
             state,
             stop,
             haptics,
+            haptic_queue,
             pump: Some(pump),
         })
     }
@@ -148,6 +162,12 @@ impl DriverFeed {
         Box::new(move || lock(&queue).pop_front())
     }
 
+    /// A source of vibration requests for the session: each one once, in order.
+    pub fn haptic_source(&self) -> Box<dyn FnMut() -> Option<HapticEvent> + Send> {
+        let queue = Arc::clone(&self.haptic_queue);
+        Box::new(move || lock(&queue).pop_front())
+    }
+
     /// The frame rate the driver announced, if any.
     pub fn fps(&self) -> Option<u32> {
         lock(&self.config)
@@ -155,7 +175,7 @@ impl DriverFeed {
             .map(|c| (c.fps_milli / 1000).max(1))
     }
 
-    /// Haptic requests received so far (not yet delivered to the headset).
+    /// Haptic requests received from the driver so far.
     pub fn haptic_requests(&self) -> u64 {
         self.haptics.load(Ordering::Relaxed)
     }

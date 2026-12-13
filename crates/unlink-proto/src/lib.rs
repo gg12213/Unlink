@@ -16,6 +16,7 @@ pub mod capnp;
 pub mod control;
 pub mod driver_link;
 pub mod error;
+pub mod haptics;
 pub mod launch;
 pub mod mdns;
 pub mod media;

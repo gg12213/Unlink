@@ -145,6 +145,7 @@ impl Source {
                 video: Video::Still(image.clone()),
                 fps: 15,
                 refresh_hz,
+                haptics: None,
                 tone,
             },
             Source::Silent => Media {
@@ -152,6 +153,7 @@ impl Source {
                 video: Video::None,
                 fps,
                 refresh_hz,
+                haptics: None,
                 tone,
             },
             Source::Driver(feed) => Media {
@@ -159,6 +161,7 @@ impl Source {
                 video: Video::Stream(feed.source()),
                 fps: feed.fps().unwrap_or(fps),
                 refresh_hz,
+                haptics: Some(crate::control_session::HapticSource(feed.haptic_source())),
                 tone,
             },
             Source::Live(live) => Media {
@@ -166,6 +169,7 @@ impl Source {
                 video: Video::Live(live.source()),
                 fps,
                 refresh_hz,
+                haptics: None,
                 tone,
             },
         }
