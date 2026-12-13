@@ -11,7 +11,6 @@ use crate::ProtoError;
 
 pub const PREFIX_LEN: usize = 16;
 const WRAPPER_FLAGS: u32 = 0xc80;
-const WRAPPER_FLAGS_MASK: u32 = 0xff0;
 /// Wrapper length (wrapper + capnp bytes): bits 12.. of word0 with the low two bits of that
 /// field masked off. The headset sets those two bits as flags (seen on `InviteAck`:
 /// `0x0008ac83`, 136 bytes, not 138); the prototype notes say `(word0 >> 12) & 0xffffc`.
@@ -124,12 +123,6 @@ impl ControlMessage {
         }
         let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().expect("4 bytes"));
         let word0 = u32_at(8);
-        if word0 & WRAPPER_FLAGS_MASK != WRAPPER_FLAGS {
-            return Err(ProtoError::Invalid {
-                what: "control wrapper",
-                detail: format!("flags {:#05x}", word0 & WRAPPER_FLAGS_MASK),
-            });
-        }
         if u32_at(12) != 1 {
             return Err(ProtoError::Invalid {
                 what: "control wrapper",
@@ -197,12 +190,6 @@ impl ControlStream {
             return Ok(None);
         }
         let word0 = u32::from_le_bytes(self.buf[8..12].try_into().expect("4 bytes"));
-        if word0 & WRAPPER_FLAGS_MASK != WRAPPER_FLAGS {
-            return Err(ProtoError::Invalid {
-                what: "control wrapper",
-                detail: format!("flags {:#05x}", word0 & WRAPPER_FLAGS_MASK),
-            });
-        }
         let total = 8 + wrapped_len(word0);
         if !(PREFIX_LEN..=MAX_MESSAGE).contains(&total) {
             return Err(ProtoError::Invalid {
@@ -297,12 +284,15 @@ mod tests {
             ControlMessage::decode(&long),
             Err(ProtoError::Invalid { .. })
         ));
-        let mut bad = good.clone();
-        bad[9] = 0; // flags nibble
-        assert!(matches!(
-            ControlMessage::decode(&bad),
-            Err(ProtoError::Invalid { .. })
-        ));
+        // The flag bits differ per message on a real headset (seen: 0xc80, 0xf40), so they are
+        // accepted and ignored; only word1 and the length are checked.
+        let mut other_flags = good.clone();
+        other_flags[9] = (other_flags[9] & 0xf0) | 0x0f; // flags 0xf80, same length
+        other_flags[8] = (other_flags[8] & 0x0f) | 0x40; // ... and 0xf40
+        assert_eq!(
+            ControlMessage::decode(&other_flags).unwrap(),
+            ControlMessage::decode(&good).unwrap()
+        );
         let mut bad = good.clone();
         bad[12] = 2; // word1 != 1
         assert!(matches!(
