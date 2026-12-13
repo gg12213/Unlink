@@ -22,3 +22,22 @@ rustc-ice-*.txt
 #  and can be added to the global gitignore or merged into this file.  For a more nuclear
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
+
+# Unlink: everything in this repository is public. Never commit private material.
+*.pem
+*.key
+*.crt
+*.cer
+*.p12
+*.pfx
+*.pcap
+*.pcapng
+*.har
+*.bin
+*.log
+.env
+.env.*
+/scratch/
+/captures/
+/local/
+/_local/

@@ -1,0 +1,65 @@
+# CLAUDE.md
+
+Unlink is an open-source PC server for Meta Quest wireless PC VR, written in Rust,
+with a SteamVR (OpenVR) driver to follow. **Everything in this repository is public.**
+
+## Privacy rules (non-negotiable)
+
+Never put any of these in files, commits, persistent logs, CI artifacts or releases:
+personal names or fragments, hostnames, personal emails, account-specific paths,
+private network details (addresses, SSIDs), credentials, pairing material, packet
+captures, certificates or keys. Use environment variables for account-specific paths.
+
+- A pairing code may be shown on screen for confirmation. It must never be written to a
+  log or a file. Types holding secrets (`ConfirmationCode`, `SliceKey`) redact `Debug`.
+- Pairing credentials belong in per-user OS secret storage (DPAPI on Windows, Secret
+  Service on Linux, a documented access-controlled fallback for headless use), never in
+  the repo. If secure storage is unavailable, fail clearly.
+- Logs go to stderr only, at a user-controlled verbosity. Error values carry sizes and
+  field names, never payload bytes.
+- Before committing, scan the diff for the items above. Commit identity must be a
+  GitHub noreply address.
+- Do not bundle proprietary controller models or other assets with unclear rights.
+
+## Reference prototype
+
+The experimental prototype checkout (Python server + C++ driver; its location is given by the maintainer, not recorded here) is a **read-only** reference. Do not
+modify it and do not assume anything is production-ready because it worked once. Port
+behavior only after re-deriving it with tests. Its `docs/protocol/14-production-handoff.md`
+holds the requirements and known gaps; read other protocol notes only when the current
+milestone needs them. Docs in `docs/` here are the public sanitized subset.
+
+## Layout
+
+- `crates/unlink-proto`: pure, I/O-free wire codecs (transport frames, encrypted slice
+  envelope, control-message prefix, confirmation-code math). No sockets, clocks or logging.
+- `crates/unlink-server`: the `unlink` CLI. Unimplemented commands exit 3 with an
+  explicit error; they must never print success.
+
+## Production requirements (from the handoff)
+
+- CLI-only for the server. Finish the Rust server before the SteamVR driver.
+- Explicit states for discovery, pairing, connecting, streaming, disconnect and reconnect,
+  with timeouts, bounded backoff, cancellation, and exactly-once resource cleanup. Reject
+  stale-session packets. Do not treat every stream timeout as a certificate fault.
+- Pairing must persist across restarts; provide `forget`. Preserve the handshake ordering
+  proven by tests, not assumed.
+- Frame payloads are limited to 65535 four-byte words; 200 Mb/s video needs real
+  multi-slice/fragmentation work validated on hardware. Do not claim FPS, bitrate or
+  encoder support without measurement.
+- Windows and Arch Linux are both targets. CI cannot claim Quest, GPU or SteamVR coverage.
+
+## Working rules
+
+- Verify before claiming: no Quest/GPU/SteamVR success without an actual test. State
+  what was run, what passed, what remains, and what needs real hardware.
+- Each protocol module documents its source note and verification status; keep that true.
+- Tests are deterministic: fakes for network and clock; no live devices, no private captures.
+- Gate: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace`. `unsafe` is forbidden workspace-wide.
+- Commit tested, reviewed work in focused milestones. Push only reviewed commits.
+
+## Status
+
+Milestone 1 (done): CLI skeleton and the transport/slice/control/pairing-code codecs.
+Next: Cap'n Proto message layer, discovery, then the pairing state machine and credential store.

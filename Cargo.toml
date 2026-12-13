@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = ["crates/unlink-proto", "crates/unlink-server"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/unlink-org/Unlink"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+# Keep absolute developer paths out of shipped binaries.
+strip = "debuginfo"

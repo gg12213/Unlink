@@ -1,0 +1,261 @@
+//! The 16-byte prefix in front of each pairing/control Cap'n Proto message:
+//! `[outer 8B][wrapper 8B][capnp single segment]` (protocol note 11, section 10.2).
+//!
+//! Outer: `u16le field0 | u16le field1 | u32le seq`. The headset sent `0x0110`
+//! and `0x0115`; their meaning is unverified, so they are preserved verbatim
+//! and a server mirrors what it saw. Wrapper: `word0 = (len << 12) | 0xc80 | type`
+//! with `len = 8 + capnp.len()`, `word1 = 1`. Status: layout verified on the
+//! prototype; only the message types listed in note 11 are named.
+
+use crate::ProtoError;
+
+pub const PREFIX_LEN: usize = 16;
+const WRAPPER_FLAGS: u32 = 0xc80;
+const WRAPPER_FLAGS_MASK: u32 = 0xff0;
+const MAX_WRAPPED_LEN: usize = 0xf_ffff; // 20 bits above the 12-bit flag/type field
+
+/// Pairing message kinds (low nibble of wrapper word 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageType {
+    Invite,
+    InviteOk,
+    InviteAck,
+    InviteError,
+    Bye,
+    Pairing,
+    CodeGeneration,
+    CodeGenerationAck,
+    ProcessRecovered,
+    /// A nibble not named in note 11 (including 0 = PairingAck), kept as-is.
+    Other(u8),
+}
+
+impl MessageType {
+    pub fn from_nibble(n: u8) -> Self {
+        match n {
+            1 => Self::Invite,
+            2 => Self::InviteOk,
+            3 => Self::InviteAck,
+            4 => Self::InviteError,
+            5 => Self::Bye,
+            7 => Self::Pairing,
+            9 => Self::CodeGeneration,
+            10 => Self::CodeGenerationAck,
+            11 => Self::ProcessRecovered,
+            other => Self::Other(other & 0xf),
+        }
+    }
+
+    pub fn nibble(self) -> u8 {
+        match self {
+            Self::Invite => 1,
+            Self::InviteOk => 2,
+            Self::InviteAck => 3,
+            Self::InviteError => 4,
+            Self::Bye => 5,
+            Self::Pairing => 7,
+            Self::CodeGeneration => 9,
+            Self::CodeGenerationAck => 10,
+            Self::ProcessRecovered => 11,
+            Self::Other(n) => n & 0xf,
+        }
+    }
+}
+
+/// One pairing/control message: opaque Cap'n Proto bytes plus envelope fields.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ControlMessage {
+    pub field0: u16,
+    pub field1: u16,
+    pub seq: u32,
+    pub message_type: MessageType,
+    /// Cap'n Proto segment bytes (parsed by a later milestone).
+    pub capnp: Vec<u8>,
+}
+
+// Pairing values and fingerprints live inside `capnp`; never print it.
+impl std::fmt::Debug for ControlMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlMessage")
+            .field("type", &self.message_type)
+            .field("seq", &self.seq)
+            .field("capnp_len", &self.capnp.len())
+            .finish()
+    }
+}
+
+impl ControlMessage {
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let wrapped = 8 + self.capnp.len();
+        if wrapped > MAX_WRAPPED_LEN {
+            return Err(ProtoError::PayloadTooLarge {
+                len: self.capnp.len(),
+                max: MAX_WRAPPED_LEN - 8,
+            });
+        }
+        let word0 =
+            ((wrapped as u32) << 12) | WRAPPER_FLAGS | u32::from(self.message_type.nibble());
+        let mut out = Vec::with_capacity(PREFIX_LEN + self.capnp.len());
+        out.extend_from_slice(&self.field0.to_le_bytes());
+        out.extend_from_slice(&self.field1.to_le_bytes());
+        out.extend_from_slice(&self.seq.to_le_bytes());
+        out.extend_from_slice(&word0.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&self.capnp);
+        Ok(out)
+    }
+
+    /// Parse exactly one message; `bytes` must contain precisely the prefix and
+    /// the declared Cap'n Proto length.
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        if bytes.len() < PREFIX_LEN {
+            return Err(ProtoError::Truncated {
+                what: "control prefix",
+                needed: PREFIX_LEN,
+                have: bytes.len(),
+            });
+        }
+        let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().expect("4 bytes"));
+        let word0 = u32_at(8);
+        if word0 & WRAPPER_FLAGS_MASK != WRAPPER_FLAGS {
+            return Err(ProtoError::Invalid {
+                what: "control wrapper",
+                detail: format!("flags {:#05x}", word0 & WRAPPER_FLAGS_MASK),
+            });
+        }
+        if u32_at(12) != 1 {
+            return Err(ProtoError::Invalid {
+                what: "control wrapper",
+                detail: format!("word1 = {}", u32_at(12)),
+            });
+        }
+        let wrapped = (word0 >> 12) as usize;
+        if wrapped < 8 {
+            return Err(ProtoError::Invalid {
+                what: "control wrapper",
+                detail: format!("length {wrapped}"),
+            });
+        }
+        let capnp_len = wrapped - 8;
+        let have = bytes.len() - PREFIX_LEN;
+        if have < capnp_len {
+            return Err(ProtoError::Truncated {
+                what: "control message",
+                needed: capnp_len,
+                have,
+            });
+        }
+        if have > capnp_len {
+            return Err(ProtoError::Invalid {
+                what: "control message",
+                detail: format!("{} trailing bytes", have - capnp_len),
+            });
+        }
+        Ok(Self {
+            field0: u16::from_le_bytes([bytes[0], bytes[1]]),
+            field1: u16::from_le_bytes([bytes[2], bytes[3]]),
+            seq: u32_at(4),
+            message_type: MessageType::from_nibble((word0 & 0xf) as u8),
+            capnp: bytes[PREFIX_LEN..].to_vec(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Note 11 documents an Invite with wrapper word0 `0x00450c81` (wrapped length
+    /// 1104 = 8 + 1096 capnp bytes). Only the prefix is pinned here.
+    #[test]
+    fn invite_prefix_matches_documented_bytes() {
+        let m = ControlMessage {
+            field0: 0x0110,
+            field1: 0x0115,
+            seq: 0,
+            message_type: MessageType::Invite,
+            capnp: vec![0; 1104 - 8],
+        };
+        let b = m.encode().unwrap();
+        assert_eq!(&b[..8], &[0x10, 0x01, 0x15, 0x01, 0, 0, 0, 0]);
+        assert_eq!(&b[8..16], &[0x81, 0x0c, 0x45, 0x00, 1, 0, 0, 0]);
+        assert_eq!(ControlMessage::decode(&b).unwrap(), m);
+    }
+
+    #[test]
+    fn every_known_type_round_trips() {
+        for n in 0..16u8 {
+            let t = MessageType::from_nibble(n);
+            assert_eq!(t.nibble(), n);
+            let m = ControlMessage {
+                field0: 1,
+                field1: 2,
+                seq: n.into(),
+                message_type: t,
+                capnp: vec![0xaa; 16],
+            };
+            assert_eq!(ControlMessage::decode(&m.encode().unwrap()).unwrap(), m);
+        }
+    }
+
+    #[test]
+    fn rejects_bad_wrapper_and_lengths() {
+        let good = ControlMessage {
+            field0: 0,
+            field1: 0,
+            seq: 0,
+            message_type: MessageType::Bye,
+            capnp: vec![0; 8],
+        }
+        .encode()
+        .unwrap();
+        assert!(matches!(
+            ControlMessage::decode(&good[..15]),
+            Err(ProtoError::Truncated { .. })
+        ));
+        assert!(matches!(
+            ControlMessage::decode(&good[..good.len() - 1]),
+            Err(ProtoError::Truncated { .. })
+        ));
+        let mut long = good.clone();
+        long.push(0);
+        assert!(matches!(
+            ControlMessage::decode(&long),
+            Err(ProtoError::Invalid { .. })
+        ));
+        let mut bad = good.clone();
+        bad[9] = 0; // flags nibble
+        assert!(matches!(
+            ControlMessage::decode(&bad),
+            Err(ProtoError::Invalid { .. })
+        ));
+        let mut bad = good.clone();
+        bad[12] = 2; // word1 != 1
+        assert!(matches!(
+            ControlMessage::decode(&bad),
+            Err(ProtoError::Invalid { .. })
+        ));
+        let mut bad = good;
+        bad[10] = 0;
+        bad[11] = 0;
+        bad[9] &= 0x0f; // wrapped length 0
+        bad[9] |= 0xc0;
+        assert!(matches!(
+            ControlMessage::decode(&bad),
+            Err(ProtoError::Invalid { .. })
+        ));
+    }
+
+    #[test]
+    fn debug_hides_body() {
+        let m = ControlMessage {
+            field0: 0,
+            field1: 0,
+            seq: 3,
+            message_type: MessageType::Pairing,
+            capnp: vec![0x5a; 8],
+        };
+        let s = format!("{m:?}");
+        assert!(s.contains("capnp_len") && !s.contains("90"));
+    }
+}
