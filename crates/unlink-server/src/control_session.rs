@@ -16,6 +16,10 @@ use std::collections::BTreeMap;
 const NS_PER_MS: u64 = 1_000_000;
 /// Delay between the RUNTIMEIPC confirmation and the still image (the prototype waited 2 s).
 const VIDEO_DELAY_NS: u64 = 2_000_000_000;
+/// Frame period for the repeated still image (15 frames/s, the prototype's software rate).
+const FRAME_INTERVAL_NS: u64 = 66_666_667;
+/// Frames sent before slices start naming the mesh (the prototype's bootstrap).
+const BOOTSTRAP_FRAMES: u64 = 15;
 /// How long an unanswered clock probe blocks the next one.
 const PROBE_TIMEOUT_NS: i64 = 1_000_000_000;
 const MAX_CLOCK_SAMPLES: usize = 32;
@@ -115,6 +119,8 @@ pub enum Notice {
     ClockSynced,
     /// The still image was written to the headset.
     StillImageSent,
+    /// The rectification mesh was written; repeated frames follow.
+    MeshSent,
     Failed(Failure),
 }
 
@@ -163,7 +169,10 @@ pub struct ControlSession {
     pending_echo: Option<(u32, i64)>,
     media: Option<(SliceKey, Image)>,
     video_due: Option<u64>,
-    video_sent: bool,
+    video_started: bool,
+    frame_index: u64,
+    slice_seq: u32,
+    next_frame_at: u64,
 }
 
 impl ControlSession {
@@ -193,7 +202,10 @@ impl ControlSession {
             pending_echo: None,
             media: None,
             video_due: None,
-            video_sent: false,
+            video_started: false,
+            frame_index: 0,
+            slice_seq: 0,
+            next_frame_at: 0,
         }
     }
 
@@ -228,7 +240,11 @@ impl ControlSession {
     }
 
     pub fn next_deadline(&self) -> Option<u64> {
-        let video = self.video_due.filter(|_| !self.video_sent);
+        let video = if self.video_started {
+            Some(self.next_frame_at)
+        } else {
+            self.video_due
+        };
         [self.deadline, video].into_iter().flatten().min()
     }
 
@@ -273,7 +289,7 @@ impl ControlSession {
                 ),
             }
         }
-        self.try_send_still(now, &mut out);
+        self.drive_video(now, &mut out);
         out
     }
 
@@ -282,7 +298,7 @@ impl ControlSession {
         if !self.is_finished() && self.deadline.is_some_and(|d| now >= d) {
             self.fail(Failure::Timeout(self.stage), &mut out);
         } else {
-            self.try_send_still(now, &mut out);
+            self.drive_video(now, &mut out);
         }
         out
     }
@@ -467,31 +483,70 @@ impl ControlSession {
         self.pending_echo = None;
     }
 
-    /// Send the still image once, when it is due and the clock offset is known.
-    fn try_send_still(&mut self, now: u64, out: &mut Output) {
-        let due = self.video_due.is_some_and(|d| now >= d);
-        let (Some(offset), true, false, Some((key, image))) = (
-            self.clock_offset(),
-            due,
-            self.video_sent,
-            self.media.as_ref(),
-        ) else {
+    /// Send the image when it is due and the clock offset is known, then the mesh, then keep
+    /// repeating video-only frames at a fixed rate. The first frames name no mesh; later ones name
+    /// [`media::MESH_ID`] (the sequence the prototype used before the headset showed a picture).
+    fn drive_video(&mut self, now: u64, out: &mut Output) {
+        let Some(offset) = self.clock_offset() else {
             return;
         };
+        let Some(due) = self.video_due else {
+            return;
+        };
+        if now < due || (self.video_started && now < self.next_frame_at) {
+            return;
+        }
+        let Some((key, image)) = self.media.as_ref() else {
+            return;
+        };
+        let first = !self.video_started;
+        let frame_index = self.frame_index + 1;
         let info = FrameInfo {
-            frame_index: 1,
-            mesh_id: 0,
+            frame_index,
+            mesh_id: if frame_index > BOOTSTRAP_FRAMES {
+                media::MESH_ID
+            } else {
+                0
+            },
             timestamp_ns: (now as i64).saturating_add(offset),
             fov_tangents: FrameInfo::UNIT_FOV,
         };
-        let sealed = media::frame_chunks(&info, image).and_then(|c| media::seal_chunks(0, &c, key));
-        match sealed {
-            Ok((frames, _next)) => {
-                self.video_sent = true;
-                for f in frames {
+        // Parameter sets travel with the first frame only.
+        let current;
+        let image = if first {
+            image
+        } else {
+            current = Image {
+                config: Vec::new(),
+                video: image.video.clone(),
+            };
+            &current
+        };
+        let sealed = media::frame_chunks(&info, image)
+            .and_then(|c| media::seal_chunks(self.slice_seq, &c, key));
+        let mesh = if first {
+            media::rectify_mesh_frames(media::STILL_WIDTH, media::STILL_HEIGHT, media::MESH_ID)
+        } else {
+            Ok(Vec::new())
+        };
+        match sealed.and_then(|s| mesh.map(|m| (s, m))) {
+            Ok(((frames, next), mesh)) => {
+                for f in frames.iter().chain(&mesh) {
                     out.to_peer.extend(f.encode());
                 }
-                out.notices.push(Notice::StillImageSent);
+                self.slice_seq = next;
+                self.frame_index = frame_index;
+                self.video_started = true;
+                self.next_frame_at =
+                    if now.saturating_sub(self.next_frame_at) >= FRAME_INTERVAL_NS || first {
+                        now.saturating_add(FRAME_INTERVAL_NS)
+                    } else {
+                        self.next_frame_at + FRAME_INTERVAL_NS
+                    };
+                if first {
+                    out.notices.push(Notice::StillImageSent);
+                    out.notices.push(Notice::MeshSent);
+                }
             }
             Err(e) => {
                 let stage = self.stage;
@@ -918,9 +973,21 @@ mod tests {
             "sent as soon as the clock is known"
         );
         let offset = s.clock_offset().unwrap();
-        let sent = topic_frames(&out.to_peer);
-        assert!(s.tick(3000 * MS).to_peer.is_empty(), "only once");
-        assert_eq!(s.next_deadline(), None);
+        assert!(out.notices.contains(&Notice::MeshSent));
+        let all = topic_frames(&out.to_peer);
+        let mesh: Vec<_> = all
+            .iter()
+            .filter(|f| f.header.channel == media::RECTIFY_MESH)
+            .collect();
+        assert_eq!(mesh.len(), 4, "the mesh follows the first image");
+        let sent: Vec<Frame> = all
+            .into_iter()
+            .filter(|f| f.header.channel == unlink_proto::slice::CHANNEL)
+            .collect();
+        assert!(
+            s.tick(2100 * MS).to_peer.is_empty(),
+            "next frame is a period later"
+        );
         assert_eq!(sent.len(), 4);
         let key = media::media_key(&secret);
         let plain: Vec<Vec<u8>> = sent
@@ -941,6 +1008,61 @@ mod tests {
             "PC time plus the measured offset"
         );
         assert_eq!(plain[3][..4], [0, 0, 0, 1]);
+    }
+
+    fn decrypt_slices(
+        frames: &[Frame],
+        key: &unlink_proto::slice::SliceKey,
+    ) -> Vec<(u32, Vec<u8>)> {
+        frames
+            .iter()
+            .filter(|f| f.header.channel == unlink_proto::slice::CHANNEL)
+            .map(|f| {
+                let s = unlink_proto::slice::EncryptedSlice::from_frame(f).unwrap();
+                (s.topic_sequence, s.open(key).unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_image_repeats_without_parameter_sets_and_names_the_mesh_after_the_bootstrap() {
+        let secret = [7u8; 64];
+        let image = tiny_image();
+        let config_len = image.config.len();
+        let mut s = ControlSession::new(Timeouts::default(), 0)
+            .with_still_image(media::media_key(&secret), image);
+        let sent = handshake(&mut s);
+        let origin = probe_origin(&sent);
+        s.on_bytes(20 * MS, &quest(4, MessageType::Echo, vec![]));
+        let theirs = origin + 5 * MS as i64;
+        s.on_bytes(25 * MS, &echo_reply(1, origin, theirs, theirs));
+        s.on_bytes(30 * MS, &headset_offer(0));
+        let key = media::media_key(&secret);
+        let mut now = 2030 * MS;
+        let first = decrypt_slices(&topic_frames(&s.tick(now).to_peer), &key);
+        assert_eq!(first.len(), 4);
+        assert_eq!(
+            first[2].1.len(),
+            config_len,
+            "parameter sets ride with the first frame"
+        );
+        let mut next_seq = 4;
+        let mut mesh_ids = Vec::new();
+        for _ in 0..16 {
+            now += 67 * MS;
+            let frames = decrypt_slices(&topic_frames(&s.tick(now).to_peer), &key);
+            assert_eq!(frames.len(), 3, "table, metadata, picture only");
+            assert_eq!(frames[0].0, next_seq, "slice sequences never repeat");
+            next_seq += 3;
+            mesh_ids.push(u32::from_le_bytes(frames[1].1[16..20].try_into().unwrap()));
+        }
+        // Frame indices 2..=15 name no mesh; from 16 on they name it.
+        assert_eq!(&mesh_ids[..14], &[0; 14]);
+        assert_eq!(&mesh_ids[14..], &[media::MESH_ID; 2]);
+        assert!(
+            s.tick(now + 10 * MS).to_peer.is_empty(),
+            "paced, not flooding"
+        );
     }
 
     #[test]

@@ -244,6 +244,9 @@ fn serve_launch(
             Notice::StillImageSent => {
                 let _ = writeln!(o, "Launch: test image sent.");
             }
+            Notice::MeshSent => {
+                let _ = writeln!(o, "Launch: mesh sent; repeating the image at 15 frames/s.");
+            }
             Notice::RuntimeIpc(r) => {
                 let _ = writeln!(o, "Launch: runtime IPC {r:?}.");
             }

@@ -201,6 +201,79 @@ pub fn seal_chunks(
     Ok((frames, next))
 }
 
+/// Topic that carries the rectification mesh.
+pub const RECTIFY_MESH: u8 = 0x04;
+/// The mesh id slice metadata refers to (observed value).
+pub const MESH_ID: u32 = 1000;
+/// Size of the still image the neutral mesh is built for.
+pub const STILL_WIDTH: u32 = 1920;
+pub const STILL_HEIGHT: u32 = 1088;
+const MESH_SIDE: usize = 65;
+
+/// A neutral two-eye rectification mesh (a flat grid per eye, split at the seam), as four
+/// frames on the mesh topic: a segment table and three segments. Each frame starts with its
+/// own sequence number counted from zero. The headset needs it before it will show slices
+/// that name `mesh_id`.
+pub fn rectify_mesh_frames(
+    width: u32,
+    height: u32,
+    mesh_id: u32,
+) -> Result<Vec<Frame>, ProtoError> {
+    let eye_vertices = MESH_SIDE * MESH_SIDE;
+    let (mut vertices, mut indices) = (Vec::new(), Vec::new());
+    let last = (MESH_SIDE - 1) as f32;
+    for eye in 0..2usize {
+        for row in 0..MESH_SIDE {
+            let v = row as f32 / last;
+            for col in 0..MESH_SIDE {
+                let u = (eye as f32 + col as f32 / last) / 2.0;
+                for x in [2.0 * u - 1.0, 1.0 - 2.0 * v, u, v] {
+                    vertices.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+        }
+        for row in 0..MESH_SIDE - 1 {
+            for col in 0..MESH_SIDE - 1 {
+                let index = (eye * eye_vertices + row * MESH_SIDE + col) as u16;
+                let below = index + MESH_SIDE as u16;
+                for i in [index, index + 1, below, index + 1, below + 1, below] {
+                    indices.extend_from_slice(&i.to_le_bytes());
+                }
+            }
+        }
+    }
+    let vertex_count = (2 * eye_vertices) as u64;
+    let vertex_list = 1 | ((vertex_count * 2) << 3 | 7) << 32;
+    let vertex_tag = (vertex_count << 2) | (2 << 32);
+    let index_list = 1 | (((indices.len() / 2) as u64) << 3 | 3) << 32;
+    let mut head = Vec::new();
+    head.extend(((3u64 << 32) | (2u64 << 48)).to_le_bytes());
+    for v in [mesh_id, width, height, width, height, 0] {
+        head.extend(v.to_le_bytes());
+    }
+    head.extend((2u64 | (1 << 32)).to_le_bytes());
+    head.extend((2u64 | (2 << 32)).to_le_bytes());
+    let mut segment1 = [vertex_list.to_le_bytes(), vertex_tag.to_le_bytes()].concat();
+    segment1.extend(vertices);
+    let mut segment2 = index_list.to_le_bytes().to_vec();
+    segment2.extend(indices);
+    let segments = [head, segment1, segment2];
+    let mut table = 2u32.to_le_bytes().to_vec();
+    for s in &segments {
+        table.extend(((s.len() / 8) as u32).to_le_bytes());
+    }
+    [table]
+        .into_iter()
+        .chain(segments)
+        .zip(0u32..)
+        .map(|(part, seq)| {
+            let mut payload = seq.to_le_bytes().to_vec();
+            payload.extend(part);
+            Frame::new(0x10, RECTIFY_MESH, payload)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +297,22 @@ mod tests {
             nal(19, 20, true),
         ]
         .concat()
+    }
+
+    #[test]
+    fn mesh_is_four_sequenced_frames_with_the_id_and_size_in_the_header() {
+        let f = rectify_mesh_frames(STILL_WIDTH, STILL_HEIGHT, MESH_ID).unwrap();
+        assert_eq!(f.len(), 4);
+        let seqs: Vec<u32> = f
+            .iter()
+            .map(|x| u32::from_le_bytes(x.payload[..4].try_into().unwrap()))
+            .collect();
+        assert_eq!(seqs, [0, 1, 2, 3]);
+        assert!(f.iter().all(|x| x.header.channel == RECTIFY_MESH));
+        let head = &f[1].payload;
+        let word = |o: usize| u32::from_le_bytes(head[o..o + 4].try_into().unwrap());
+        assert_eq!((word(12), word(16), word(20)), (MESH_ID, 1920, 1088));
+        assert_eq!(f[0].payload.len(), 4 + 16, "segment table");
     }
 
     #[test]
