@@ -63,6 +63,20 @@ impl<'a> Message<'a> {
         Ok(Self { segment: body })
     }
 
+    /// Wrap a bare segment (no segment table), as the tracking topics carry.
+    pub fn from_segment(segment: &'a [u8]) -> Result<Self, ProtoError> {
+        if segment.is_empty() || segment.len() % WORD != 0 {
+            return Err(invalid("segment is not a whole number of words"));
+        }
+        Ok(Self { segment })
+    }
+
+    /// The root struct of a table-less segment (see [`Message::from_segment`]) is the same as
+    /// [`Message::root`]; this alias keeps call sites explicit.
+    pub fn root_bare(&self) -> Result<StructReader<'a>, ProtoError> {
+        self.root()
+    }
+
     /// The root struct.
     pub fn root(&self) -> Result<StructReader<'a>, ProtoError> {
         self.struct_at(0)?
@@ -161,6 +175,56 @@ impl<'a> StructReader<'a> {
             return Ok(None);
         }
         self.msg.struct_at(self.start + self.data_words + index)
+    }
+
+    pub fn i64_at(&self, byte_offset: usize) -> i64 {
+        i64::from_le_bytes(self.data_bytes(byte_offset))
+    }
+
+    pub fn f32_at(&self, byte_offset: usize) -> f32 {
+        f32::from_le_bytes(self.data_bytes(byte_offset))
+    }
+
+    /// Follow an inline-composite struct list at pointer `index`; `None` if null or absent.
+    pub fn struct_list_ptr(
+        &self,
+        index: usize,
+    ) -> Result<Option<Vec<StructReader<'a>>>, ProtoError> {
+        if index >= self.ptr_words {
+            return Ok(None);
+        }
+        let ptr_word = self.start + self.data_words + index;
+        let p = self.msg.pointer(ptr_word)?;
+        if p == 0 {
+            return Ok(None);
+        }
+        if p & 3 != 1 || (p >> 32) & 7 != 7 {
+            return Err(invalid("pointer is not an inline-composite list"));
+        }
+        let words = (p >> 35) as usize;
+        let at = self.msg.target(ptr_word, p)?;
+        self.msg.check_range(at, 1 + words)?;
+        let tag = self.msg.pointer(at)?;
+        if tag & 3 != 0 {
+            return Err(invalid("list tag is not a struct tag"));
+        }
+        let count = ((tag as u32) >> 2) as usize;
+        let data_words = ((tag >> 32) & 0xffff) as usize;
+        let ptr_words = ((tag >> 48) & 0xffff) as usize;
+        let stride = data_words + ptr_words;
+        if count.checked_mul(stride).is_none_or(|n| n > words) {
+            return Err(invalid("list elements extend past the list"));
+        }
+        Ok(Some(
+            (0..count)
+                .map(|i| StructReader {
+                    msg: self.msg,
+                    start: at + 1 + i * stride,
+                    data_words,
+                    ptr_words,
+                })
+                .collect(),
+        ))
     }
 
     /// Follow a `List(UInt8)`/`Data` pointer; `None` if null or absent.

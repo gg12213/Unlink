@@ -42,12 +42,14 @@ fn execute(
             port,
             launch_port,
             test_image,
+            show_tracking,
         } => crate::pair_cmd::pair(
             &crate::pair_cmd::Options {
                 address: *address,
                 port: *port,
                 launch_port: *launch_port,
                 test_image: test_image.as_deref(),
+                show_tracking: *show_tracking,
             },
             out,
             err,
@@ -57,12 +59,14 @@ fn execute(
             port,
             launch_port,
             test_image,
+            show_tracking,
         } => crate::pair_cmd::run(
             &crate::pair_cmd::Options {
                 address: *address,
                 port: *port,
                 launch_port: *launch_port,
                 test_image: test_image.as_deref(),
+                show_tracking: *show_tracking,
             },
             out,
             err,

@@ -49,6 +49,8 @@ pub struct Options<'a> {
     pub port: u16,
     pub launch_port: u16,
     pub test_image: Option<&'a std::path::Path>,
+    /// Print head pose (once a second) and controller button changes while streaming.
+    pub show_tracking: bool,
 }
 
 pub fn pair(opts: &Options, out: &mut impl Write, err: &mut impl Write) -> u8 {
@@ -92,6 +94,7 @@ struct Context {
     trusted: Option<[u8; 32]>,
     identity_key: Vec<u8>,
     image: Option<Image>,
+    show_tracking: bool,
 }
 
 fn serve_all(mode: Mode, opts: &Options, out: &mut impl Write) -> Result<u8, String> {
@@ -190,6 +193,7 @@ fn serve_all(mode: Mode, opts: &Options, out: &mut impl Write) -> Result<u8, Str
         trusted,
         identity_key,
         image,
+        show_tracking: opts.show_tracking,
     };
     let result = match mode {
         Mode::Pair => match attempt(&ctx, mode, out)? {
@@ -326,7 +330,14 @@ fn attempt(ctx: &Context, mode: Mode, out: &mut impl Write) -> Result<Attempt, S
                 .image
                 .clone()
                 .map(|i| (unlink_proto::media::media_key(&p.streaming_secret.0), i));
-            let cancelled = serve_launch(launch_listener, ctx.tx.clone(), &ctx.rx, media, out);
+            let cancelled = serve_launch(
+                launch_listener,
+                ctx.tx.clone(),
+                &ctx.rx,
+                media,
+                ctx.show_tracking,
+                out,
+            );
             // Held open until the launch session ends: the headset closes its side as soon as
             // ours does, and then no longer offers Launch.
             for s in &held {
@@ -360,6 +371,7 @@ fn serve_launch(
     tx: mpsc::Sender<NetEvent>,
     rx: &mpsc::Receiver<NetEvent>,
     media: Option<(SliceKey, Image)>,
+    show_tracking: bool,
     out: &mut impl Write,
 ) -> bool {
     use crate::control_session::{Failure, Notice, Stage, Timeouts};
@@ -380,6 +392,27 @@ fn serve_launch(
             Notice::MeshSent => {
                 let _ = writeln!(o, "Launch: mesh sent; repeating the image at 15 frames/s.");
             }
+            Notice::Input {
+                device,
+                pressed,
+                touched,
+            } if show_tracking => {
+                let hand = if *device == 0 { "left" } else { "right" };
+                let _ = writeln!(
+                    o,
+                    "Input: {hand} pressed={pressed:#010x} touched={touched:#010x}"
+                );
+            }
+            Notice::Head {
+                position_mm,
+                orientation_milli,
+            } if show_tracking => {
+                let _ = writeln!(
+                    o,
+                    "Head: position {position_mm:?} mm, orientation {orientation_milli:?} (x y z w, thousandths)"
+                );
+            }
+            Notice::Input { .. } | Notice::Head { .. } => {}
             Notice::RuntimeIpc(r) => {
                 let _ = writeln!(o, "Launch: runtime IPC {r:?}.");
             }

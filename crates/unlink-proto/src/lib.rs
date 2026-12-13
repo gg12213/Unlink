@@ -21,6 +21,7 @@ pub mod pairing;
 pub mod pairing_code;
 pub mod ripc;
 pub mod slice;
+pub mod tracking;
 pub mod transport;
 
 pub use error::ProtoError;

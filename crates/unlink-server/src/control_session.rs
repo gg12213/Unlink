@@ -33,6 +33,7 @@ use unlink_proto::media::{self, FrameInfo, Image};
 use unlink_proto::pairing::build_pairing;
 use unlink_proto::ripc::{self, Capabilities, KIND_CONFIRM, KIND_PC_OFFER, StartupReceiver};
 use unlink_proto::slice::SliceKey;
+use unlink_proto::tracking::{self, Poses, Reassembler};
 use unlink_proto::transport::FrameDecoder;
 
 /// Where the handshake stands.
@@ -121,6 +122,17 @@ pub enum Notice {
     StillImageSent,
     /// The rectification mesh was written; repeated frames follow.
     MeshSent,
+    /// A controller's press or touch bits changed (raw wire bits; most are unmapped).
+    Input {
+        device: u8,
+        pressed: u32,
+        touched: u32,
+    },
+    /// The head pose, at most once a second: millimetres and orientation in thousandths.
+    Head {
+        position_mm: [i32; 3],
+        orientation_milli: [i32; 4],
+    },
     Failed(Failure),
 }
 
@@ -158,6 +170,11 @@ pub struct ControlSession {
     failure: Option<Failure>,
     deadline: Option<u64>,
     topics: BTreeMap<(u8, u8), u64>,
+    pose_topic: Reassembler,
+    input_topic: Reassembler,
+    latest_poses: Option<Poses>,
+    last_buttons: [Option<(u32, u32)>; 2],
+    next_head_notice: u64,
     local_caps: Capabilities,
     ripc_receiver: StartupReceiver,
     peer_caps: Option<Capabilities>,
@@ -187,6 +204,11 @@ impl ControlSession {
             echo_id: 1,
             failure: None,
             topics: BTreeMap::new(),
+            pose_topic: Reassembler::new(),
+            input_topic: Reassembler::new(),
+            latest_poses: None,
+            last_buttons: [None; 2],
+            next_head_notice: 0,
             local_caps: Capabilities {
                 ids: ripc::PC_CAPABILITY_IDS.to_vec(),
                 system_id: 1,
@@ -268,6 +290,9 @@ impl ControlSession {
                     .topics
                     .entry((frame.header.class, frame.header.channel))
                     .or_default() += 1;
+                if frame.header.class == 0x10 {
+                    self.on_tracking_frame(now, &frame, &mut out);
+                }
                 if frame.header.channel == ripc::RUNTIMEIPC {
                     if let Some(caps) = self.ripc_receiver.receive(&frame) {
                         self.peer_caps = Some(caps);
@@ -291,6 +316,58 @@ impl ControlSession {
         }
         self.drive_video(now, &mut out);
         out
+    }
+
+    /// The most recent valid pose message from the headset.
+    pub fn latest_poses(&self) -> Option<&Poses> {
+        self.latest_poses.as_ref()
+    }
+
+    fn on_tracking_frame(
+        &mut self,
+        now: u64,
+        frame: &unlink_proto::transport::Frame,
+        out: &mut Output,
+    ) {
+        match frame.header.channel {
+            tracking::POSE_TOPIC => {
+                if let Some(seg) = self.pose_topic.push(frame) {
+                    // A malformed message is skipped; the next one replaces it.
+                    if let Ok(poses) = tracking::decode_poses(&seg) {
+                        if now >= self.next_head_notice {
+                            if let Some(h) = poses.head {
+                                self.next_head_notice = now + NS_PER_MS * 1000;
+                                out.notices.push(Notice::Head {
+                                    position_mm: h.position.map(|v| (v * 1000.0) as i32),
+                                    orientation_milli: h.orientation.map(|v| (v * 1000.0) as i32),
+                                });
+                            }
+                        }
+                        self.latest_poses = Some(poses);
+                    }
+                }
+            }
+            tracking::INPUT_TOPIC => {
+                if let Some(seg) = self.input_topic.push(frame) {
+                    for i in tracking::decode_inputs(&seg).unwrap_or_default() {
+                        let bits = (i.pressed, i.touched);
+                        let slot = &mut self.last_buttons[usize::from(i.device)];
+                        if *slot != Some(bits) {
+                            let first = slot.is_none();
+                            *slot = Some(bits);
+                            if !first || bits != (0, 0) {
+                                out.notices.push(Notice::Input {
+                                    device: i.device,
+                                    pressed: i.pressed,
+                                    touched: i.touched,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn tick(&mut self, now: u64) -> Output {
@@ -779,6 +856,46 @@ mod tests {
                 .to_peer
                 .is_empty()
         );
+    }
+
+    fn input_message(seq: u32, device: u32, pressed: u32) -> Vec<u8> {
+        // root(2 data, 1 ptr) at word 0; list pointer at word 3; tag at word 4; one entry of
+        // eight data words from word 5.
+        let mut w = [0u64; 13];
+        w[0] = (2u64 << 32) | (1u64 << 48);
+        w[3] = 1 | (7u64 << 32) | (8u64 << 35);
+        w[4] = (1u64 << 2) | (8u64 << 32);
+        w[5] = u64::from(device) | (u64::from(pressed) << 32);
+        let seg: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let mut header = seq.to_le_bytes().to_vec();
+        header.extend(0u32.to_le_bytes());
+        header.extend(((seg.len() / 8) as u32).to_le_bytes());
+        let mut body = (seq + 1).to_le_bytes().to_vec();
+        body.extend(seg);
+        let mut out = Frame::new(0x10, 0x23, header).unwrap().encode();
+        out.extend(Frame::new(0x10, 0x23, body).unwrap().encode());
+        out
+    }
+
+    #[test]
+    fn button_changes_are_reported_once_and_idle_state_is_silent() {
+        let mut s = ControlSession::new(Timeouts::default(), 0);
+        handshake(&mut s);
+        let mut notices = Vec::new();
+        for (i, pressed) in [0u32, 0, 0x100, 0x100, 0x100, 0].into_iter().enumerate() {
+            let o = s.on_bytes(10 * MS, &input_message(100 + 2 * i as u32, 0, pressed));
+            notices.extend(o.notices);
+        }
+        let changes: Vec<_> = notices
+            .iter()
+            .filter_map(|n| match n {
+                Notice::Input {
+                    device, pressed, ..
+                } => Some((*device, *pressed)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(changes, [(0, 0x100), (0, 0)]);
     }
 
     #[test]

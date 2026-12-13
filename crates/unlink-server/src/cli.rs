@@ -55,6 +55,9 @@ pub enum Command {
         /// an IDR picture) on the headset. Diagnostic; no video encoder is involved.
         #[arg(long)]
         test_image: Option<std::path::PathBuf>,
+        /// Print head pose and controller button changes (raw bits) while streaming.
+        #[arg(long)]
+        show_tracking: bool,
     },
     /// Show the paired headset and the current connection stage.
     Status,
@@ -75,6 +78,9 @@ pub enum Command {
         /// Show this HEVC still image (see `pair --test-image`) once the headset launches.
         #[arg(long)]
         test_image: Option<std::path::PathBuf>,
+        /// Print head pose and controller button changes (raw bits) while streaming.
+        #[arg(long)]
+        show_tracking: bool,
     },
     /// Advertise this PC to headsets over mDNS until interrupted (diagnostic).
     /// Only advertises: nothing accepts connections yet, so a headset that selects it will fail.
