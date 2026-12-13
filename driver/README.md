@@ -17,11 +17,11 @@ never run against a headset.**
 | `device/pose_math.h`: pose and button mapping | unit tested |
 | `driver.cpp`: provider, HMD, controllers, display redirect | compiles; not run in SteamVR |
 | `video/virtual_display.*`: capture ring, pacing, frame send | compiles; not run |
-| `video/frame_encoder.*`: GPU encoder | **not implemented**: `make_encoder` returns none, so frames are dropped and the driver logs why |
+| `video/frame_encoder.*`, `video/mf_encoder.cpp`: GPU encoder (Media Foundation hardware HEVC; NVENC on NVIDIA) | `tests/encoder_probe.cpp` encoded 120 frames on one NVIDIA GPU, forced keyframes worked, output decodes with ffmpeg; not run inside SteamVR, other GPU vendors untested |
 
 Known gaps:
 
-- No GPU encoder yet (NVENC, AMF, QuickSync). This is the next piece and needs real hardware.
+- The encoder uses the Windows hardware HEVC encoder (NVIDIA, AMD and Intel expose one) and has no software fallback; only NVIDIA was tried. Frames are single-slice, so a frame over 262,140 bytes cannot be sent yet: the probe's largest 1080-line frame at 100 Mb/s was about 199 KB, but a larger keyframe could exceed the limit.
 - SteamVR does not say which head pose a `Present()` used; the driver echoes the newest pose it
   published. Measure on hardware.
 - Display geometry (resolution, field of view, no distortion) is a placeholder, not calibrated.
@@ -46,7 +46,7 @@ $env:UNLINK_CPP_INTEROP_EXE = "<build dir>\interop_client.exe"
 cargo test -p unlink-server --test cpp_interop -- --ignored
 ```
 
-## Use (once an encoder exists)
+## Use
 
 Registering a driver changes your SteamVR configuration, so do it yourself:
 `vrpathreg adddriver <dir>/unlink` (and `removedriver` to undo). The driver stays idle unless an

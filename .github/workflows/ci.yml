@@ -72,3 +72,24 @@ jobs:
           persist-credentials: false
       - name: cargo-deny (licenses, advisories, sources)
         run: cargo install cargo-deny --locked --version 0.22.3 && cargo deny check
+
+  driver:
+    # Builds the C++ SteamVR driver and runs its unit tests, then the interop test against the
+    # real Rust listener. No GPU, SteamVR or headset is available: the encoder probe is built
+    # but cannot run, so a green job says nothing about video.
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build driver and run its tests
+        shell: pwsh
+        run: ./scripts/build-driver.ps1
+      - name: Toolchain
+        shell: bash
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Interop with the Rust driver-link listener
+        shell: pwsh
+        run: |
+          $env:UNLINK_CPP_INTEROP_EXE = Join-Path $PWD "target/driver-build/interop_client.exe"
+          cargo test -p unlink-server --test cpp_interop --locked -- --ignored

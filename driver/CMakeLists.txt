@@ -25,10 +25,11 @@ add_library(driver_unlink SHARED
   src/driver.cpp
   src/link/link_client.cpp
   src/video/virtual_display.cpp
-  src/video/frame_encoder.cpp)
+  src/video/frame_encoder.cpp
+  src/video/mf_encoder.cpp)
 target_include_directories(driver_unlink PRIVATE src)
 target_include_directories(driver_unlink SYSTEM PRIVATE include)
-target_link_libraries(driver_unlink PRIVATE ws2_32 d3d11 dxgi)
+target_link_libraries(driver_unlink PRIVATE ws2_32 d3d11 dxgi mfplat mf mfuuid strmiids ole32 oleaut32)
 if(MSVC)
   target_compile_options(driver_unlink PRIVATE /W4 /permissive-)
 endif()
@@ -44,3 +45,8 @@ install(DIRECTORY manifest/ DESTINATION unlink)
 add_executable(interop_client tests/interop_client.cpp src/link/link_client.cpp)
 target_include_directories(interop_client PRIVATE src)
 target_link_libraries(interop_client PRIVATE ws2_32)
+
+# Needs a GPU with a hardware HEVC encoder, so it is not a ctest. Writes an Annex B file.
+add_executable(encoder_probe tests/encoder_probe.cpp src/video/frame_encoder.cpp src/video/mf_encoder.cpp)
+target_include_directories(encoder_probe PRIVATE src)
+target_link_libraries(encoder_probe PRIVATE d3d11 dxgi mfplat mf mfuuid strmiids ole32 oleaut32)

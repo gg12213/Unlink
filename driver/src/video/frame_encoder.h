@@ -33,8 +33,8 @@ public:
 };
 
 // Picks the best available encoder for `device`. Returns nullptr and sets `reason` when none
-// is implemented. At this milestone none is: GPU encoders (NVENC, AMF, QuickSync) are the next
-// piece of driver work and need real hardware to validate.
+// is implemented. Hardware only (NVENC, AMF or QuickSync via
+// Media Foundation); there is no software fallback.
 std::unique_ptr<FrameEncoder> make_encoder(ID3D11Device* device, const EncoderParams& params,
                                            std::string& reason);
 

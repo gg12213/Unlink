@@ -101,7 +101,7 @@ void VirtualDisplay::Present(const vr::PresentInfo_t* info, uint32_t info_size) 
         slot->texture.Reset();
         slot->desc = desc;
         slot->desc.Usage = D3D11_USAGE_DEFAULT;
-        slot->desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        slot->desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
         slot->desc.CPUAccessFlags = 0;
         slot->desc.MiscFlags = 0;
         if (FAILED(device_->CreateTexture2D(&slot->desc, nullptr, &slot->texture))) {
