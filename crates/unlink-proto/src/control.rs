@@ -14,11 +14,19 @@ const WRAPPER_FLAGS: u32 = 0xc80;
 /// Wrapper length (wrapper + capnp bytes): bits 12.. of word0 with the low two bits of that
 /// field masked off. The headset sets those two bits as flags (seen on `InviteAck`:
 /// `0x0008ac83`, 136 bytes, not 138); the prototype notes say `(word0 >> 12) & 0xffffc`.
-fn wrapped_len(word0: u32) -> usize {
+pub(crate) fn wrapped_len(word0: u32) -> usize {
     ((word0 >> 12) & 0xf_fffc) as usize
 }
 
 const MAX_WRAPPED_LEN: usize = 0xf_ffff; // 20 bits above the 12-bit flag/type field
+
+/// The frame header word count for a control message with `capnp_len` body bytes. The header's
+/// second u16 is the transport payload length in 4-byte words (everything after the 4-byte
+/// frame header): `0x3b` for the 224-byte `InviteOk`, `0x0b` for `Pairing`. Earlier notes called
+/// it a per-type channel id; it is the same for every message of equal size. [V by sizes]
+pub fn frame_words(capnp_len: usize) -> u16 {
+    ((PREFIX_LEN - 4 + capnp_len) / 4) as u16
+}
 
 /// Pairing message kinds (low nibble of wrapper word 0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +36,8 @@ pub enum MessageType {
     InviteAck,
     InviteError,
     Bye,
+    /// Clock-sync ping/pong on the raw launch connection (nibble 6).
+    Echo,
     Pairing,
     CodeGeneration,
     CodeGenerationAck,
@@ -44,6 +54,7 @@ impl MessageType {
             3 => Self::InviteAck,
             4 => Self::InviteError,
             5 => Self::Bye,
+            6 => Self::Echo,
             7 => Self::Pairing,
             9 => Self::CodeGeneration,
             10 => Self::CodeGenerationAck,
@@ -59,6 +70,7 @@ impl MessageType {
             Self::InviteAck => 3,
             Self::InviteError => 4,
             Self::Bye => 5,
+            Self::Echo => 6,
             Self::Pairing => 7,
             Self::CodeGeneration => 9,
             Self::CodeGenerationAck => 10,

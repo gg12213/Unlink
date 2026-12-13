@@ -37,7 +37,11 @@ fn execute(
     err: &mut impl Write,
 ) -> u8 {
     match command {
-        Command::Pair { address, port } => crate::pair_cmd::pair(*address, *port, out, err),
+        Command::Pair {
+            address,
+            port,
+            launch_port,
+        } => crate::pair_cmd::pair(*address, *port, *launch_port, out, err),
         Command::Status => status(open, out, err),
         Command::Forget => forget(open, out, err),
         Command::Advertise {

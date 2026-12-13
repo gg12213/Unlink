@@ -10,9 +10,11 @@
 //! - [`control`]: the 16-byte prefix in front of pairing/control Cap'n Proto messages.
 //! - [`pairing_code`]: the six-digit confirmation code math.
 
+pub mod builtin;
 pub mod capnp;
 pub mod control;
 pub mod error;
+pub mod launch;
 pub mod mdns;
 pub mod pairing;
 pub mod pairing_code;

@@ -7,7 +7,9 @@
 
 use std::net::IpAddr;
 
-const TLS_HANDSHAKE_RECORD: u8 = 0x16;
+/// First byte of a TLS handshake record: what the headset's client socket sends first on the
+/// pairing port.
+pub const TLS_HANDSHAKE_RECORD: u8 = 0x16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -41,14 +43,22 @@ pub enum Verdict {
 pub struct Correlator {
     entries: Vec<Entry>,
     timeout_ms: u64,
+    client_first_byte: u8,
 }
 
 impl Correlator {
     /// `timeout_ms` bounds how long an unpaired socket may wait.
     pub fn new(timeout_ms: u64) -> Self {
+        Self::expecting(timeout_ms, TLS_HANDSHAKE_RECORD)
+    }
+
+    /// A correlator whose client socket is the one whose first byte is `client_first_byte`
+    /// (`0x10`, the built-in frame class, on the raw launch connection).
+    pub fn expecting(timeout_ms: u64, client_first_byte: u8) -> Self {
         Self {
             entries: Vec::new(),
             timeout_ms,
+            client_first_byte,
         }
     }
 
@@ -73,7 +83,7 @@ impl Correlator {
         else {
             return Verdict::Pending;
         };
-        if byte != TLS_HANDSHAKE_RECORD {
+        if byte != self.client_first_byte {
             self.entries.retain(|e| e.id != id);
             return Verdict::Reject;
         }

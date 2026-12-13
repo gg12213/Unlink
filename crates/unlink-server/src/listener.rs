@@ -41,11 +41,11 @@ pub enum Outcome {
 
 const MAX_POLL: Duration = Duration::from_millis(250);
 
-struct Conn {
-    stream: TcpStream,
+pub(crate) struct Conn {
+    pub(crate) stream: TcpStream,
     /// Bytes received before the connection was paired into a session.
-    pending: Vec<u8>,
-    seen_first: bool,
+    pub(crate) pending: Vec<u8>,
+    pub(crate) seen_first: bool,
 }
 
 struct Active<E: InviteOkEncoder> {
@@ -65,29 +65,7 @@ pub fn run_pairing<E: InviteOkEncoder>(
     on_notice: &mut dyn FnMut(&Notice),
 ) -> io::Result<Outcome> {
     let stop = Arc::new(AtomicBool::new(false));
-    listener.set_nonblocking(true)?;
-    let acceptor = {
-        let (stop, tx) = (Arc::clone(&stop), tx.clone());
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((s, a)) => {
-                        // Some platforms (Windows) hand back sockets that inherit non-blocking mode.
-                        if s.set_nonblocking(false).is_err() {
-                            continue;
-                        }
-                        if tx.send(NetEvent::Accepted(s, a)).is_err() {
-                            return;
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(20))
-                    }
-                    Err(_) => return,
-                }
-            }
-        })
-    };
+    let acceptor = spawn_acceptor(listener, tx.clone(), Arc::clone(&stop))?;
 
     let start = Instant::now();
     let now = || start.elapsed().as_millis() as u64;
@@ -286,13 +264,42 @@ fn start_session<E: InviteOkEncoder>(
     });
 }
 
-fn close(conns: &mut HashMap<u64, Conn>, id: u64) {
+/// Accept connections on a background thread until `stop` is set. Sockets are switched back to
+/// blocking mode: some platforms (Windows) hand back sockets that inherit the listener's
+/// non-blocking mode.
+pub(crate) fn spawn_acceptor(
+    listener: TcpListener,
+    tx: Sender<NetEvent>,
+    stop: Arc<AtomicBool>,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    listener.set_nonblocking(true)?;
+    Ok(std::thread::spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((s, a)) => {
+                    if s.set_nonblocking(false).is_err() {
+                        continue;
+                    }
+                    if tx.send(NetEvent::Accepted(s, a)).is_err() {
+                        return;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => return,
+            }
+        }
+    }))
+}
+
+pub(crate) fn close(conns: &mut HashMap<u64, Conn>, id: u64) {
     if let Some(c) = conns.remove(&id) {
         let _ = c.stream.shutdown(Shutdown::Both);
     }
 }
 
-fn spawn_reader(id: u64, stream: &TcpStream, tx: Sender<NetEvent>) {
+pub(crate) fn spawn_reader(id: u64, stream: &TcpStream, tx: Sender<NetEvent>) {
     let Ok(mut s) = stream.try_clone() else {
         let _ = tx.send(NetEvent::Closed(id));
         return;

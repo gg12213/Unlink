@@ -48,6 +48,9 @@ pub enum Command {
         /// Port to listen on (default: a free port chosen by the OS, advertised to the headset).
         #[arg(long, default_value_t = 0)]
         port: u16,
+        /// Port for the launch connection the headset opens after pairing (default 52161).
+        #[arg(long, default_value_t = 52161)]
+        launch_port: u16,
     },
     /// Show the paired headset and the current connection stage.
     Status,

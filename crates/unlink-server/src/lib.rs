@@ -7,9 +7,11 @@
 
 pub mod cli;
 pub mod commands;
+pub mod control_session;
 pub mod correlator;
 pub mod discovery;
 pub mod identity;
+pub mod launch_io;
 pub mod listener;
 pub mod mdns_io;
 pub mod pair_cmd;

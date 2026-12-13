@@ -11,9 +11,7 @@
 use sha2::{Digest, Sha256};
 use unlink_proto::ProtoError;
 use unlink_proto::control::{ControlMessage, ControlStream, MessageType};
-use unlink_proto::pairing::{
-    build_code_generation, build_pairing, build_process_recovered, tls_pairing_channel,
-};
+use unlink_proto::pairing::{build_code_generation, build_pairing, build_process_recovered};
 use unlink_proto::pairing_code::ConfirmationCode;
 use unlink_tls::{
     Randomness, ServerHandshake, ServerIdentity, Session, SessionEvent, TlsError,
@@ -425,7 +423,7 @@ impl<E: InviteOkEncoder> PairingDriver<E> {
         else {
             return Err("session closed".into());
         };
-        let field1 = tls_pairing_channel(message_type).ok_or("no channel id for message type")?;
+        let field1 = unlink_proto::control::frame_words(capnp.len());
         let bytes = ControlMessage {
             field0: OUTER_FIELD0,
             field1,

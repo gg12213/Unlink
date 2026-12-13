@@ -12,7 +12,6 @@ use sha2::{Digest, Sha256};
 
 use crate::ProtoError;
 use crate::capnp::{Builder, Message};
-use crate::control::MessageType;
 use crate::pairing_code::VALUE_LEN;
 
 fn missing(what: &'static str, detail: &str) -> ProtoError {
@@ -20,23 +19,6 @@ fn missing(what: &'static str, detail: &str) -> ProtoError {
         what,
         detail: detail.into(),
     }
-}
-
-/// Outer-header channel id used for each message type on the TLS pairing
-/// sockets (note 11 section 14, [V]). The raw stream control channel uses
-/// different ids (section 20), so this is transport-specific.
-pub fn tls_pairing_channel(t: MessageType) -> Option<u16> {
-    Some(match t {
-        MessageType::Invite => 0x0115,
-        MessageType::InviteOk => 0x003b,
-        MessageType::InviteAck => 0x0023,
-        MessageType::CodeGeneration => 0x001d,
-        MessageType::Pairing | MessageType::CodeGenerationAck => 0x000b,
-        MessageType::ProcessRecovered => 0x0009,
-        // PairingAck is `Other(0)`.
-        MessageType::Other(0) => 0x000b,
-        _ => return None,
-    })
 }
 
 /// Quest -> PC `Invite` (root data7/ptr13). [V] fields: sessionType u16 @0, sessionId u64 @48.
@@ -203,6 +185,7 @@ pub fn build_process_recovered(session_id: u64) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::control::ControlMessage;
+    use crate::control::MessageType;
 
     fn value(seed: u8) -> [u8; VALUE_LEN] {
         std::array::from_fn(|i| seed.wrapping_add(i as u8))
@@ -283,7 +266,7 @@ mod tests {
         );
         let framed = ControlMessage {
             field0: 0x0110,
-            field1: tls_pairing_channel(MessageType::Pairing).unwrap(),
+            field1: crate::control::frame_words(build_pairing(1, 7, 52161).len()),
             seq: 2,
             message_type: MessageType::Pairing,
             capnp: build_pairing(1, 7, 52161),
@@ -341,9 +324,10 @@ mod tests {
             hex,
             "f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b"
         );
-        assert_eq!(tls_pairing_channel(MessageType::Invite), Some(0x115));
-        assert_eq!(tls_pairing_channel(MessageType::Other(0)), Some(0x0b));
-        assert_eq!(tls_pairing_channel(MessageType::Bye), None);
+        // The header word count equals the frame length in words (0x3b for InviteOk, 0x0b for Pairing).
+        assert_eq!(crate::control::frame_words(224), 0x3b);
+        assert_eq!(crate::control::frame_words(32), 0x0b);
+        assert_eq!(crate::control::frame_words(1096), 0x115);
     }
 
     #[test]

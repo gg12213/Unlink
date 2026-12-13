@@ -80,7 +80,7 @@ pub enum Event {
 }
 
 /// Messages the driver must send. The driver owns encoding, outer sequence
-/// numbers and channel ids (`unlink_proto::pairing::tls_pairing_channel`).
+/// numbers and header word counts (`unlink_proto::control::frame_words`).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outgoing {
     /// Needs the captured-template builder from a later milestone.
