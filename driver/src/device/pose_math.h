@@ -61,6 +61,7 @@ constexpr HandMask kRightMask{0x1, 0x2, 0x4, 0, 0x0100'0000};
 class Motion {
 public:
     void reset() { have_ = false; }
+    void set_alpha(double alpha) { alpha_ = alpha; }
     // `time_ns` is the sample's own timestamp (headset clock).
     void apply(vr::DriverPose_t& out, int64_t time_ns) {
         const double q[4] = {out.qRotation.w, out.qRotation.x, out.qRotation.y, out.qRotation.z};
@@ -69,7 +70,7 @@ public:
             if (dt >= 0.002 && dt <= 0.1) {
                 for (int i = 0; i < 3; ++i) {
                     const double v = (out.vecPosition[i] - last_pos_[i]) / dt;
-                    vel_[i] = kAlpha * v + (1 - kAlpha) * vel_[i];
+                    vel_[i] = alpha_ * v + (1 - alpha_) * vel_[i];
                 }
                 // Rotation taking the old orientation to the new one, in the driver frame.
                 const double c[4] = {last_q_[0], -last_q_[1], -last_q_[2], -last_q_[3]};
@@ -82,9 +83,9 @@ public:
                     double angle = 2.0 * std::atan2(s, d[0]);
                     if (angle > 3.14159265358979) angle -= 6.28318530717959;  // shortest way round
                     for (int i = 0; i < 3; ++i)
-                        ang_[i] = kAlpha * (d[i + 1] / s * angle / dt) + (1 - kAlpha) * ang_[i];
+                        ang_[i] = alpha_ * (d[i + 1] / s * angle / dt) + (1 - alpha_) * ang_[i];
                 } else {
-                    for (double& a : ang_) a *= (1 - kAlpha);
+                    for (double& a : ang_) a *= (1 - alpha_);
                 }
             }
         } else {
@@ -101,7 +102,7 @@ public:
     }
 
 private:
-    static constexpr double kAlpha = 0.6;
+    double alpha_ = 0.6;
     bool have_ = false;
     int64_t last_time_ = 0;
     double last_pos_[3]{}, last_q_[4]{1, 0, 0, 0}, vel_[3]{}, ang_[3]{};

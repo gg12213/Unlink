@@ -228,6 +228,12 @@ public:
             in->UpdateScalarComponent(h, now, 0);
             last = now;
         };
+        if (e.pressed != last_pressed_) {
+            last_pressed_ = e.pressed;
+            char line[96];
+            std::snprintf(line, sizeof(line), "Unlink input %s pressed=0x%08x", hand_ == 0 ? "left" : "right", e.pressed);
+            log(line);
+        }
         set_bool(first_, v_first_, (e.pressed & mask_.first) != 0);
         set_bool(second_, v_second_, (e.pressed & mask_.second) != 0);
         set_bool(stick_click_, v_stick_click_, (e.pressed & mask_.stick) != 0);
@@ -247,6 +253,7 @@ private:
     unsigned hand_;
     dev::HandMask mask_;
     double pitch_ = 0.0;
+    uint32_t last_pressed_ = 0;
     vr::VRInputComponentHandle_t haptic_ = vr::k_ulInvalidInputComponentHandle, first_ = haptic_,
                                  second_ = haptic_, stick_click_ = haptic_, menu_ = haptic_,
                                  stick_x_ = haptic_, stick_y_ = haptic_, grip_ = haptic_,
@@ -311,8 +318,17 @@ public:
         uint32_t mbps = uint32_t(vr::VRSettings()->GetInt32("driver_unlink", "bitrate_mbps"));
         if (mbps < 5 || mbps > 500) mbps = 100;
 
-        floor_offset_ = vr::VRSettings()->GetFloat("driver_unlink", "floor_offset_m");
-        if (!std::isfinite(floor_offset_) || floor_offset_ < -3.f || floor_offset_ > 3.f) floor_offset_ = 0.f;
+        floor_offset_ = setting_float("floor_offset_m", 1.6f, -3.f, 3.f);
+        // Prediction. SteamVR extrapolates each pose from its timestamp to the moment of display
+        // using the velocities given here, so noisy or too-large velocities overshoot. All of these
+        // can be tuned in the driver settings; 0 gain turns prediction off.
+        controller_gain_ = setting_float("controller_prediction_gain", 0.5f, 0.f, 2.f);
+        head_gain_ = setting_float("head_prediction_gain", 0.7f, 0.f, 2.f);
+        age_compensation_ = setting_float("pose_age_compensation", 1.0f, 0.f, 1.f);
+        const double alpha = setting_float("velocity_smoothing", 0.4f, 0.05f, 1.f);
+        head_motion_.set_alpha(alpha);
+        left_motion_.set_alpha(alpha);
+        right_motion_.set_alpha(alpha);
         link_.start();
         display_ = std::make_unique<ulnk::video::VirtualDisplay>(
             link_, [this] { return head_for_frame(); }, fps, mbps * 1000, [](const char* m) { log(m); });
@@ -389,17 +405,28 @@ private:
     }
 
     // Raises the tracking origin from eye level to the floor and adds velocities for prediction.
-    vr::DriverPose_t shape(vr::DriverPose_t pose, dev::Motion& motion, int64_t time_ns, bool valid) {
+    vr::DriverPose_t shape(vr::DriverPose_t pose, dev::Motion& motion, int64_t time_ns, bool valid, float gain) {
         if (!valid) {
             motion.reset();
             return pose;
         }
         pose.vecPosition[1] += floor_offset_;
         motion.apply(pose, time_ns);
+        for (int i = 0; i < 3; ++i) {
+            pose.vecVelocity[i] *= gain;
+            pose.vecAngularVelocity[i] *= gain;
+        }
+        pose.poseTimeOffset *= age_compensation_;
         return pose;
     }
 
-    float floor_offset_ = 0.f;
+    static float setting_float(const char* key, float fallback, float lo, float hi) {
+        vr::EVRSettingsError err = vr::VRSettingsError_None;
+        const float v = vr::VRSettings()->GetFloat("driver_unlink", key, &err);
+        return err == vr::VRSettingsError_None && std::isfinite(v) && v >= lo && v <= hi ? v : fallback;
+    }
+
+    float floor_offset_ = 0.f, controller_gain_ = 0.5f, head_gain_ = 0.7f, age_compensation_ = 1.f;
     dev::Motion head_motion_, left_motion_, right_motion_;
 
     void pose_loop() {
@@ -415,13 +442,13 @@ private:
                 lost = false;
                 const auto& t = snap.tracking;
                 const int64_t held = int64_t(now - snap.received_ns);
-                headset_.Publish(shape(dev::to_driver_pose(t.head.pose, t.head.valid, t.age_ns, held, 0.0), head_motion_, t.head.pose.time_ns, t.head.valid));
+                headset_.Publish(shape(dev::to_driver_pose(t.head.pose, t.head.valid, t.age_ns, held, 0.0), head_motion_, t.head.pose.time_ns, t.head.valid, head_gain_));
                 {
                     std::lock_guard<std::mutex> lock(head_mutex_);
                     head_ = t.head;
                 }
-                left_.Publish(shape(dev::to_driver_pose(t.left.pose, t.left.pose_valid, t.age_ns, held, left_.pitch()), left_motion_, t.left.pose.time_ns, t.left.pose_valid));
-                right_.Publish(shape(dev::to_driver_pose(t.right.pose, t.right.pose_valid, t.age_ns, held, right_.pitch()), right_motion_, t.right.pose.time_ns, t.right.pose_valid));
+                left_.Publish(shape(dev::to_driver_pose(t.left.pose, t.left.pose_valid, t.age_ns, held, left_.pitch()), left_motion_, t.left.pose.time_ns, t.left.pose_valid, controller_gain_));
+                right_.Publish(shape(dev::to_driver_pose(t.right.pose, t.right.pose_valid, t.age_ns, held, right_.pitch()), right_motion_, t.right.pose.time_ns, t.right.pose_valid, controller_gain_));
                 if (t.left.input_valid) left_.update_input(t.left); else left_.release_input();
                 if (t.right.input_valid) right_.update_input(t.right); else right_.release_input();
             } else if (!fresh && !lost) {

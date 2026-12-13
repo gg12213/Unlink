@@ -5,6 +5,10 @@
     "fps": 72,
     "bitrate_mbps": 100,
     "floor_offset_m": 1.6,
+    "controller_prediction_gain": 0.5,
+    "head_prediction_gain": 0.7,
+    "velocity_smoothing": 0.4,
+    "pose_age_compensation": 1.0,
     "intra_only": 1,
     "min_qp": 36
   }

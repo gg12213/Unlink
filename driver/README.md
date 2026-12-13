@@ -46,6 +46,23 @@ $env:UNLINK_CPP_INTEROP_EXE = "<build dir>\interop_client.exe"
 cargo test -p unlink-server --test cpp_interop -- --ignored
 ```
 
+## Settings
+
+Edit `resources/settings/default.vrsettings` in the installed driver folder (restart SteamVR after).
+
+| key | default | meaning |
+|---|---|---|
+| `floor_offset_m` | 1.6 | Height added to every pose. The headset's origin is at eye level, so this stands in for the floor until the headset's own floor level is found. Set it to your eye height. |
+| `controller_prediction_gain`, `head_prediction_gain` | 0.5, 0.7 | Scale on the velocities SteamVR extrapolates with. 0 turns prediction off; lower if movement overshoots. |
+| `velocity_smoothing` | 0.4 | 0.05 to 1: how fast the velocity estimate follows new samples (lower is smoother). |
+| `pose_age_compensation` | 1.0 | 0 to 1: how much of a sample's age SteamVR is told to extrapolate over. |
+| `intra_only` | 1 | 1: every picture a keyframe (verified). 0: predicted pictures (efficient, unverified on the headset). |
+| `min_qp` | 36 | Quality floor that keeps one picture under the 262,140-byte frame limit; lower it only with `intra_only` 0. |
+| `fps`, `bitrate_mbps` | 72, 100 | Frame rate and encoder bitrate. |
+
+The driver logs `Unlink input <hand> pressed=0x...` to SteamVR's `vrserver` log whenever a hand's
+pressed bits change; use it to find a button's bit.
+
 ## First SteamVR load test
 
 This is the first time the driver meets SteamVR, so expect problems. Registering a driver changes
