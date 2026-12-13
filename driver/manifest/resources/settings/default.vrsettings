@@ -3,6 +3,8 @@
     "controller_pitch_left_degrees": 45.0,
     "controller_pitch_right_degrees": 45.0,
     "fps": 72,
+    "eye_width": 960,
+    "eye_height": 1088,
     "bitrate_mbps": 100,
     "floor_offset_m": 1.6,
     "controller_prediction_gain": 0.5,

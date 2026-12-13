@@ -39,26 +39,31 @@ void log(const char* message) { vr::VRDriverLog()->Log(message); }
 
 // ---- HMD display geometry --------------------------------------------------------------
 
+// Size of one eye's picture; the stream is both eyes side by side. Set from the driver settings
+// before SteamVR asks (eye_width, eye_height).
+uint32_t g_eye_w = 960;
+uint32_t g_eye_h = 1088;
+
 // Placeholder geometry: not calibrated for any headset (see docs/steamvr/01-registration.md).
 class Display final : public vr::IVRDisplayComponent {
 public:
     void GetWindowBounds(int32_t* x, int32_t* y, uint32_t* w, uint32_t* h) override {
         *x = 0;
         *y = 0;
-        *w = 1920;
-        *h = 1088;
+        *w = 2 * g_eye_w;
+        *h = g_eye_h;
     }
     bool IsDisplayOnDesktop() override { return false; }
     bool IsDisplayRealDisplay() override { return false; }
     void GetRecommendedRenderTargetSize(uint32_t* w, uint32_t* h) override {
-        *w = 960;
-        *h = 1088;
+        *w = g_eye_w;
+        *h = g_eye_h;
     }
     void GetEyeOutputViewport(vr::EVREye eye, uint32_t* x, uint32_t* y, uint32_t* w, uint32_t* h) override {
-        *x = eye == vr::Eye_Left ? 0 : 960;
+        *x = eye == vr::Eye_Left ? 0 : g_eye_w;
         *y = 0;
-        *w = 960;
-        *h = 1088;
+        *w = g_eye_w;
+        *h = g_eye_h;
     }
     void GetProjectionRaw(vr::EVREye, float* l, float* r, float* t, float* b) override {
         // Quest 3 is about 110 by 96 degrees per eye (tangents 1.428 and 1.111). SteamVR renders a
@@ -318,6 +323,17 @@ public:
         uint32_t mbps = uint32_t(vr::VRSettings()->GetInt32("driver_unlink", "bitrate_mbps"));
         if (mbps < 5 || mbps > 500) mbps = 100;
 
+        {
+            // Picture size per eye, rounded to the encoder's 16-pixel blocks. The headset's panel is
+            // 2064x2208 per eye; larger pictures cost GPU time and need predicted frames to fit the
+            // 262,140-byte frame limit.
+            int ew = vr::VRSettings()->GetInt32("driver_unlink", "eye_width");
+            int eh = vr::VRSettings()->GetInt32("driver_unlink", "eye_height");
+            if (ew < 640 || ew > 4096) ew = 960;
+            if (eh < 640 || eh > 4096) eh = 1088;
+            g_eye_w = uint32_t(ew + 8) / 16 * 16;
+            g_eye_h = uint32_t(eh + 8) / 16 * 16;
+        }
         floor_offset_ = setting_float("floor_offset_m", 1.6f, -3.f, 3.f);
         // Prediction. SteamVR extrapolates each pose from its timestamp to the moment of display
         // using the velocities given here, so noisy or too-large velocities overshoot. All of these

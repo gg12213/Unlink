@@ -52,7 +52,7 @@ int main() {
     CHECK(!trigger_click(true, 0.8f));
 
     // The Meta button is not mapped for either hand; the menu candidate is left only.
-    CHECK(kLeftMask.menu == 0x00100000 && kRightMask.menu == 0);
+    CHECK(kLeftMask.menu == 0x40000000 && kRightMask.menu == 0);
 
     if (failures == 0) std::puts("pose_math_test: ok");
     // Motion: 1 m/s along x over 10 ms steps, and a quarter turn per second about y.

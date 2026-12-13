@@ -15,6 +15,13 @@ stands between that and something that feels like a native PC link.
   `SLICE3` (ids 10 to 13); the capture gives no evidence for that, so no splitting is built. The
   class byte (`0x10` or `0x18`) only marks whether the payload is padded. Whether the official
   stack ever exceeds one frame at its 200 Mb/s setting is unknown: the capture does not reach it.
+- **Second capture, official client at 5408x2912, 120 fps, 200 Mb/s then dynamic bit rate**
+  (3,143 pictures): still one video frame per picture on `SLICE0` (one picture in 3,143 had two
+  frames, a 120-byte and a 2-KB one); the largest picture was 163,856 bytes and the median about
+  99 KB (about 107 Mb/s at 120 pictures per second in the dynamic half). The mesh frames have the
+  same layout and grid as ours; only the size words differ (the header names 4096x2208 and
+  5440x2976 where we repeat one pair). The biggest visible gap is resolution: we render 1920x1088
+  in total (960x1088 per eye) against about eight times as many pixels officially.
 - **Why our pictures are poor.** We send all-intra pictures, and intra pictures at this size are far
   less efficient than the predicted pictures the official stream evidently uses (its sizes are
   uniform, which is what constant-bit-rate predicted coding looks like). One frame can carry about

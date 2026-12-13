@@ -59,6 +59,9 @@ Edit `resources/settings/default.vrsettings` in the installed driver folder (res
 | `intra_only` | 1 | 1: every picture a keyframe (verified). 0: predicted pictures (efficient, unverified on the headset). |
 | `min_qp` | 36 | Quality floor that keeps one picture under the 262,140-byte frame limit; lower it only with `intra_only` 0. |
 | `fps`, `bitrate_mbps` | 72, 100 | Frame rate and encoder bitrate. |
+| `eye_width`, `eye_height` | 960, 1088 | Picture size per eye (the stream is both eyes side by side, so the default is 1920x1088 in total, far below the headset's 2064x2208 per eye). Rounded to 16. Raise both for a sharper picture; a bigger picture needs `intra_only` 0 and a lower `min_qp` to fit the frame limit. Not yet tried on the headset above the default. |
+
+A first quality experiment (all unverified on the headset): `eye_width` 1920, `eye_height` 2080, `intra_only` 0, `min_qp` 24, `bitrate_mbps` 100. If the picture breaks, set `intra_only` back to 1 and the size back to the default.
 
 The driver logs `Unlink input <hand> pressed=0x...` to SteamVR's `vrserver` log whenever a hand's
 pressed bits change; use it to find a button's bit.
