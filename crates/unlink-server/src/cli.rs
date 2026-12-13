@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[command(
     name = "unlink",
     version,
-    about = "Open-source PC server for Quest wireless PC VR"
+    about = "Unlink: open-source PC server for Quest wireless PC VR"
 )]
 pub struct Cli {
     /// Log verbosity (written to stderr only; never to disk).

@@ -88,3 +88,13 @@ Do not paste pairing codes or addresses from the logs into public issues.
 Floor height and play-area offsets are expected to need manual adjustment.
 
 The OpenVR header is from Valve's OpenVR SDK (BSD 3-clause); see `LICENSE.openvr`.
+
+## Unlink page in the SteamVR dashboard
+
+While SteamVR runs, the dashboard (the menu opened with the left three-lines button) has an
+"Unlink" tab. It edits, live: render pose age, head and controller prediction, floor height, and
+shows or hides the performance panel. Values are also saved to the `driver_unlink` settings so they
+survive a restart. Picture size, frame rate, bit rate and the quality floor are shown there but are
+read when SteamVR starts, so they are changed in `default.vrsettings` or the SteamVR settings file.
+It is drawn by `unlink_overlay.exe` (`driver/overlay/`); the button layout is unit tested
+(`settings_model_test`), but the page has not been seen inside SteamVR.

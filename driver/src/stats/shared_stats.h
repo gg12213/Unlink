@@ -10,6 +10,12 @@ constexpr uint32_t kMagic = 0x4b4e4c55;  // "ULNK"
 constexpr uint32_t kVersion = 1;
 constexpr int kHistory = 90;  // one sample per second, newest last
 
+// Values the dashboard page edits while SteamVR runs. The driver loads them when `revision` changes.
+struct Tuning {
+    uint32_t revision;  // 0 until the driver publishes its starting values; the page bumps it on edits
+    float render_pose_age_ms, head_prediction_gain, controller_prediction_gain, floor_offset_m;
+};
+
 struct Shared {
     uint32_t magic;
     uint32_t version;
@@ -28,6 +34,7 @@ struct Shared {
     char encoder[64];
     float mbps_history[kHistory];
     float fps_history[kHistory];
+    Tuning tuning;
 };
 
 }  // namespace ulnk::stats
