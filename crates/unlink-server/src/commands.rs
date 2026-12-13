@@ -37,6 +37,7 @@ fn execute(
     err: &mut impl Write,
 ) -> u8 {
     match command {
+        Command::Pair { address, port } => crate::pair_cmd::pair(*address, *port, out, err),
         Command::Status => status(open, out, err),
         Command::Forget => forget(open, out, err),
         Command::Advertise {
@@ -57,9 +58,9 @@ fn execute(
                     "devices",
                     "the pairing listener, since headsets announce themselves only by connecting",
                 ),
-                Command::Pair => ("pair", "the pairing handshake"),
                 Command::Run => ("run", "the streaming session"),
-                Command::Status
+                Command::Pair { .. }
+                | Command::Status
                 | Command::Forget
                 | Command::InspectFrames { .. }
                 | Command::Advertise { .. } => {
@@ -253,7 +254,7 @@ mod tests {
 
     #[test]
     fn unimplemented_commands_fail_loudly_without_success_text() {
-        for c in [Command::Devices, Command::Pair, Command::Run] {
+        for c in [Command::Devices, Command::Run] {
             let (code, out, err) = run_cmd(c);
             assert_eq!(code, EXIT_NOT_IMPLEMENTED);
             assert!(out.is_empty());

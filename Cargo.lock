@@ -1588,7 +1588,9 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "ctrlc",
+ "getrandom",
  "keyring",
+ "rsa",
  "sha2",
  "socket2",
  "thiserror",

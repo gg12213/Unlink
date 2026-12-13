@@ -22,6 +22,11 @@ pub enum LoadError {
     Create(#[from] IdentityError),
 }
 
+/// Rebuild an identity from key bytes already read from storage.
+pub fn from_key(pkcs8_der: &[u8], now_unix: i64) -> Result<ServerIdentity, LoadError> {
+    identity_from_key(pkcs8_der, now_unix).map_err(|_| LoadError::CorruptKey)
+}
+
 /// Load the identity, creating and storing it on first use.
 pub fn load_or_create(store: &dyn RawStore, now_unix: i64) -> Result<ServerIdentity, LoadError> {
     match store.get()? {

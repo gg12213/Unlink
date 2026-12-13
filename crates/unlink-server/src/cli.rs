@@ -41,7 +41,16 @@ pub enum Command {
     /// List headsets seen on the local network (not available: headsets do not advertise).
     Devices,
     /// Pair with a headset, confirming the on-screen code.
-    Pair,
+    /// This build stops after the secure connection and the headset's first message: the
+    /// reply that lets pairing finish is not implemented yet, so no pairing is stored.
+    Pair {
+        /// This PC's IPv4 address on the headset's network.
+        #[arg(long)]
+        address: std::net::Ipv4Addr,
+        /// Port to listen on (default: a free port chosen by the OS, advertised to the headset).
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
     /// Show the paired headset and the current connection stage.
     Status,
     /// Forget the paired headset and delete its stored credentials.

@@ -161,6 +161,48 @@ impl ControlMessage {
     }
 }
 
+/// Reassembles control messages from an ordered byte stream (TLS application data).
+/// Message boundaries come from the length in the wrapper, so chunking never matters.
+#[derive(Debug, Default)]
+pub struct ControlStream {
+    buf: Vec<u8>,
+}
+
+/// Sanity bound on one control message (the largest observed is about 1.2 KB).
+const MAX_MESSAGE: usize = 64 * 1024;
+
+impl ControlStream {
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    pub fn next_message(&mut self) -> Result<Option<ControlMessage>, ProtoError> {
+        if self.buf.len() < PREFIX_LEN {
+            return Ok(None);
+        }
+        let word0 = u32::from_le_bytes(self.buf[8..12].try_into().expect("4 bytes"));
+        if word0 & WRAPPER_FLAGS_MASK != WRAPPER_FLAGS {
+            return Err(ProtoError::Invalid {
+                what: "control wrapper",
+                detail: format!("flags {:#05x}", word0 & WRAPPER_FLAGS_MASK),
+            });
+        }
+        let total = 8 + (word0 >> 12) as usize;
+        if !(PREFIX_LEN..=MAX_MESSAGE).contains(&total) {
+            return Err(ProtoError::Invalid {
+                what: "control wrapper",
+                detail: format!("message length {total}"),
+            });
+        }
+        if self.buf.len() < total {
+            return Ok(None);
+        }
+        let msg = ControlMessage::decode(&self.buf[..total])?;
+        self.buf.drain(..total);
+        Ok(Some(msg))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,5 +299,49 @@ mod tests {
         };
         let s = format!("{m:?}");
         assert!(s.contains("capnp_len") && !s.contains("90"));
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    fn msg(seq: u32, body: usize) -> ControlMessage {
+        ControlMessage {
+            field0: 0x0110,
+            field1: 0x23,
+            seq,
+            message_type: MessageType::InviteAck,
+            capnp: vec![seq as u8; body],
+        }
+    }
+
+    #[test]
+    fn splits_a_stream_regardless_of_chunking() {
+        let msgs = [msg(0, 8), msg(1, 1096), msg(2, 0), msg(3, 24)];
+        let bytes: Vec<u8> = msgs.iter().flat_map(|m| m.encode().unwrap()).collect();
+        for chunk in [1, 3, 7, 16, 100, bytes.len()] {
+            let mut s = ControlStream::default();
+            let mut got = Vec::new();
+            for piece in bytes.chunks(chunk) {
+                s.push(piece);
+                while let Some(m) = s.next_message().unwrap() {
+                    got.push(m);
+                }
+            }
+            assert_eq!(got, msgs, "chunk {chunk}");
+        }
+    }
+
+    #[test]
+    fn rejects_garbage_and_absurd_lengths() {
+        let mut s = ControlStream::default();
+        s.push(&[0; 16]);
+        assert!(s.next_message().is_err());
+        let mut bad = msg(0, 8).encode().unwrap();
+        bad[8..12].copy_from_slice(&((0xf_ffffu32 << 12) | 0xc81).to_le_bytes());
+        let mut s = ControlStream::default();
+        s.push(&bad);
+        assert!(s.next_message().is_err());
     }
 }
