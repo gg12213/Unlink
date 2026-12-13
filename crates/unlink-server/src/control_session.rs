@@ -212,6 +212,8 @@ pub struct Media {
     pub refresh_hz: u32,
     /// Vibration requests to forward to the headset's controllers.
     pub haptics: Option<HapticSource>,
+    /// PC audio to play on the headset (instead of the test tone).
+    pub audio: Option<AudioSource>,
     /// Also play the diagnostic tone.
     pub tone: bool,
 }
@@ -266,6 +268,15 @@ impl std::fmt::Debug for HapticSource {
     }
 }
 
+/// Where PC audio comes from: 10 ms stereo `f32` blocks (3,840 bytes), `None` when none is ready.
+pub struct AudioSource(pub Box<dyn FnMut() -> Option<Vec<u8>> + Send>);
+
+impl std::fmt::Debug for AudioSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AudioSource")
+    }
+}
+
 /// A producer of encoded pictures (a live encoder behind a closure). Never `Debug`-printed.
 struct FrameSource(Box<dyn FnMut() -> Option<Picture> + Send>);
 
@@ -316,6 +327,7 @@ pub struct ControlSession {
     media_key: Option<SliceKey>,
     refresh_hz: u32,
     haptic_source: Option<HapticSource>,
+    audio_source: Option<AudioSource>,
     haptic_seq: u32,
     /// Stops to send: `(due, hand)`.
     haptic_stops: Vec<(u64, u8)>,
@@ -380,6 +392,7 @@ impl ControlSession {
             media_key: None,
             refresh_hz: 72,
             haptic_source: None,
+            audio_source: None,
             haptic_seq: 0,
             haptic_stops: Vec::new(),
             current: None,
@@ -426,6 +439,7 @@ impl ControlSession {
         s.tone = media.tone;
         s.refresh_hz = media.refresh_hz;
         s.haptic_source = media.haptics;
+        s.audio_source = media.audio;
         s
     }
 
@@ -798,7 +812,8 @@ impl ControlSession {
         };
         let ids = ripc::negotiate(&self.local_caps, peer);
         self.ripc_confirmed = true;
-        self.audio_due = self.tone.then(|| now.saturating_add(AUDIO_DELAY_NS));
+        self.audio_due =
+            (self.tone || self.audio_source.is_some()).then(|| now.saturating_add(AUDIO_DELAY_NS));
         self.video_due = self
             .media_key
             .is_some()
@@ -902,7 +917,18 @@ impl ControlSession {
             self.audio_next_at = now;
         }
         while now >= self.audio_next_at {
-            let block = audio::tone_block(self.audio_samples, TONE_HZ, TONE_AMPLITUDE);
+            let block = match self.audio_source.as_mut() {
+                Some(source) => match (source.0)() {
+                    Some(b) if b.len() == audio::BLOCK_BYTES => b,
+                    Some(_) => continue,
+                    None => {
+                        // Nothing playing on the PC: send nothing and do not build up a backlog.
+                        self.audio_next_at = now;
+                        break;
+                    }
+                },
+                None => audio::tone_block(self.audio_samples, TONE_HZ, TONE_AMPLITUDE),
+            };
             let stamp = (self.audio_next_at as i64).saturating_add(offset).max(0) as u64;
             match audio::playback_frames(self.audio_seq, stamp, &block) {
                 Ok(frames) => {
@@ -1675,6 +1701,7 @@ mod tests {
             fps: 30,
             refresh_hz: 72,
             haptics: None,
+            audio: None,
             tone: false,
         });
         let sent = handshake(&mut s);
@@ -1720,6 +1747,7 @@ mod tests {
             fps: 30,
             refresh_hz: 72,
             haptics: None,
+            audio: None,
             tone: false,
         });
         let sent = handshake(&mut s);
@@ -1771,6 +1799,7 @@ mod tests {
             fps: 30,
             refresh_hz: 72,
             haptics: None,
+            audio: None,
             tone: false,
         });
         let sent = handshake(&mut s);
@@ -1874,6 +1903,7 @@ mod tests {
             fps: 30,
             refresh_hz: 72,
             haptics: Some(HapticSource(source)),
+            audio: None,
             tone: false,
         });
         started_session(&mut s);
@@ -1937,6 +1967,40 @@ mod tests {
             haptic_messages(&s.tick(2100 * MS).to_peer).is_empty(),
             "the old stop was cancelled"
         );
+    }
+
+    #[test]
+    fn pc_audio_blocks_are_sent_as_they_arrive_without_building_a_backlog() {
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        let source = {
+            let q = std::sync::Arc::clone(&queue);
+            Box::new(move || q.lock().unwrap().pop_front())
+        };
+        let mut s = ControlSession::new(Timeouts::default(), 0).with_media(Media {
+            key: media::media_key(&[0u8; 64]),
+            video: Video::None,
+            fps: 30,
+            refresh_hz: 72,
+            haptics: None,
+            audio: Some(AudioSource(source)),
+            tone: false,
+        });
+        started_session(&mut s);
+        // Nothing is sent while the PC is silent, however long that lasts.
+        assert!(audio_messages(&s.tick(1100 * MS).to_peer).is_empty());
+        assert!(audio_messages(&s.tick(5000 * MS).to_peer).is_empty());
+        {
+            let mut q = queue.lock().unwrap();
+            for _ in 0..3 {
+                q.push_back(vec![0u8; unlink_proto::audio::BLOCK_BYTES]);
+            }
+            q.push_back(vec![0u8; 12]); // a wrong-sized block is skipped, not sent
+        }
+        let m = audio_messages(&s.tick(5010 * MS).to_peer);
+        assert_eq!(m.len(), 2, "paced 10 ms apart, not in a burst");
+        let m = audio_messages(&s.tick(5030 * MS).to_peer);
+        assert_eq!(m.len(), 1, "the third; the wrong-sized block is skipped");
+        assert!(audio_messages(&s.tick(5100 * MS).to_peer).is_empty());
     }
 
     #[test]

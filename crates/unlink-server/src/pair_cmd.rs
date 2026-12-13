@@ -122,6 +122,7 @@ struct Context {
     fps: u32,
     refresh_hz: u32,
     tone: bool,
+    audio: Option<crate::audio_capture::Capture>,
     show_tracking: bool,
 }
 
@@ -137,7 +138,14 @@ enum Source {
 
 impl Source {
     /// This attempt's media: the key comes from this attempt's pairing secret.
-    fn media(&self, secret: &[u8; 64], fps: u32, refresh_hz: u32, tone: bool) -> Media {
+    fn media(
+        &self,
+        secret: &[u8; 64],
+        fps: u32,
+        refresh_hz: u32,
+        tone: bool,
+        audio: Option<crate::control_session::AudioSource>,
+    ) -> Media {
         let key = unlink_proto::media::media_key(secret);
         match self {
             Source::Still(image) => Media {
@@ -146,6 +154,7 @@ impl Source {
                 fps: 15,
                 refresh_hz,
                 haptics: None,
+                audio,
                 tone,
             },
             Source::Silent => Media {
@@ -154,6 +163,7 @@ impl Source {
                 fps,
                 refresh_hz,
                 haptics: None,
+                audio,
                 tone,
             },
             Source::Driver(feed) => Media {
@@ -162,6 +172,7 @@ impl Source {
                 fps: feed.fps().unwrap_or(fps),
                 refresh_hz,
                 haptics: Some(crate::control_session::HapticSource(feed.haptic_source())),
+                audio,
                 tone,
             },
             Source::Live(live) => Media {
@@ -170,6 +181,7 @@ impl Source {
                 fps,
                 refresh_hz,
                 haptics: None,
+                audio,
                 tone,
             },
         }
@@ -299,6 +311,25 @@ fn serve_all(mode: Mode, opts: &SessionArgs, out: &mut impl Write) -> Result<u8,
     );
     let _ = out.flush();
 
+    let audio = if opts.audio {
+        match crate::audio_capture::Capture::start() {
+            Ok(c) => {
+                let _ = writeln!(
+                    out,
+                    "Audio: capturing the default output device ({}).",
+                    c.description()
+                );
+                Some(c)
+            }
+            Err(e) => {
+                let _ = writeln!(out, "error: {e}");
+                return Ok(EXIT_INVALID_INPUT);
+            }
+        }
+    } else {
+        None
+    };
+
     let ctx = Context {
         listener,
         launch_listener,
@@ -312,6 +343,7 @@ fn serve_all(mode: Mode, opts: &SessionArgs, out: &mut impl Write) -> Result<u8,
         video,
         fps: opts.fps,
         refresh_hz: opts.refresh_hz,
+        audio,
         tone: opts.test_tone,
         show_tracking: opts.show_tracking,
     };
@@ -459,10 +491,17 @@ fn attempt(ctx: &Context, mode: Mode, out: &mut impl Write) -> Result<Attempt, S
                     ));
                 }
             }
-            let media = ctx
-                .video
-                .as_ref()
-                .map(|v| v.media(&p.streaming_secret.0, ctx.fps, ctx.refresh_hz, ctx.tone));
+            let media = ctx.video.as_ref().map(|v| {
+                v.media(
+                    &p.streaming_secret.0,
+                    ctx.fps,
+                    ctx.refresh_hz,
+                    ctx.tone,
+                    ctx.audio
+                        .as_ref()
+                        .map(|c| crate::control_session::AudioSource(c.source())),
+                )
+            });
             let cancelled = serve_launch(
                 launch_listener,
                 ctx.tx.clone(),

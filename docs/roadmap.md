@@ -73,15 +73,16 @@ Notes from reading the Windows driver source of ALVR; none of its code is used h
 | Adaptive bitrate | not started |
 | Real floor and boundary | unknown whether the headset sends it |
 | Haptics to the headset | built (topic 0x07, `unlink-proto::haptics`): the server forwards the newest request per hand, then a stop after its duration. Unit tested; the prototype's 0.6 s, 120 Hz event made both controllers vibrate on one Quest 3, this code is not yet tried on a headset |
-| PC audio (WASAPI loopback) and microphone (virtual cable) | idea only; see below |
+| PC audio to the headset | built behind `--audio` (Windows): WASAPI loopback through `cpal`, mixed to stereo, resampled to 48 kHz, sent as 10 ms blocks; conversion unit tested, capture starts on one PC, never heard on a headset |
+| Headset microphone to the PC | decoded and counted only; needs a virtual cable (idea below) |
 | USB cable link | not started; Air Link is the target for now |
 | Linux and Arch | server builds and runs; pairing from the headset failed in one test; no driver |
 | Release packaging and installer | not started |
 
-## Audio idea (not started)
+## Audio
 
-Safe Rust through `cpal`: WASAPI loopback for PC output on Windows, a `pactl` virtual sink on
-Linux; the headset microphone to an existing signed virtual cable on Windows or a `pactl` virtual
+PC output: done for Windows as described above; Linux would need a PulseAudio/PipeWire monitor
+source (not started). Still open: the headset microphone to an existing signed virtual cable on Windows or a `pactl` virtual
 source on Linux. No driver signing needed.
 
 ## Motion smoothing

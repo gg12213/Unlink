@@ -75,6 +75,10 @@ pub struct SessionArgs {
     /// Take pictures from the SteamVR driver over the local link instead of a test source.
     #[arg(long, conflicts_with_all = ["test_image", "test_pattern"])]
     pub driver_link: bool,
+    /// Play the PC's audio (what the default output device is playing) on the headset. Windows
+    /// only; not yet tried on a headset.
+    #[arg(long, conflicts_with = "test_tone")]
+    pub audio: bool,
     /// After launch, play a quiet 440 Hz test tone on the headset. Diagnostic.
     #[arg(long)]
     pub test_tone: bool,

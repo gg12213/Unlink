@@ -5,6 +5,7 @@
 //! with an explicit "not implemented" error and a distinct exit code; they
 //! never print success.
 
+pub mod audio_capture;
 pub mod cli;
 pub mod commands;
 pub mod control_session;
