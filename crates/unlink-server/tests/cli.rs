@@ -35,7 +35,7 @@ fn bad_log_level_is_a_usage_error() {
 
 #[test]
 fn unimplemented_command_is_honest() {
-    let o = unlink(&["run"]);
+    let o = unlink(&["devices"]);
     assert_eq!(o.status.code(), Some(3));
     assert!(o.stdout.is_empty());
 }

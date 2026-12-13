@@ -60,8 +60,22 @@ pub enum Command {
     Status,
     /// Forget the paired headset and delete its stored credentials.
     Forget,
-    /// Run the server and stream to the paired headset.
-    Run,
+    /// Wait for the paired headset, confirm it on this PC automatically, and serve its session.
+    /// Repeats with bounded backoff until interrupted. Requires `unlink pair` first.
+    Run {
+        /// This PC's IPv4 address on the headset's network.
+        #[arg(long)]
+        address: std::net::Ipv4Addr,
+        /// Port to listen on (default: a free port chosen by the OS, advertised to the headset).
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Port for the launch connection the headset opens after pairing (default 52161).
+        #[arg(long, default_value_t = 52161)]
+        launch_port: u16,
+        /// Show this HEVC still image (see `pair --test-image`) once the headset launches.
+        #[arg(long)]
+        test_image: Option<std::path::PathBuf>,
+    },
     /// Advertise this PC to headsets over mDNS until interrupted (diagnostic).
     /// Only advertises: nothing accepts connections yet, so a headset that selects it will fail.
     Advertise {

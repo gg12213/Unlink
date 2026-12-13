@@ -43,10 +43,27 @@ fn execute(
             launch_port,
             test_image,
         } => crate::pair_cmd::pair(
-            *address,
-            *port,
-            *launch_port,
-            test_image.as_deref(),
+            &crate::pair_cmd::Options {
+                address: *address,
+                port: *port,
+                launch_port: *launch_port,
+                test_image: test_image.as_deref(),
+            },
+            out,
+            err,
+        ),
+        Command::Run {
+            address,
+            port,
+            launch_port,
+            test_image,
+        } => crate::pair_cmd::run(
+            &crate::pair_cmd::Options {
+                address: *address,
+                port: *port,
+                launch_port: *launch_port,
+                test_image: test_image.as_deref(),
+            },
             out,
             err,
         ),
@@ -70,8 +87,8 @@ fn execute(
                     "devices",
                     "the pairing listener, since headsets announce themselves only by connecting",
                 ),
-                Command::Run => ("run", "the streaming session"),
                 Command::Pair { .. }
+                | Command::Run { .. }
                 | Command::Status
                 | Command::Forget
                 | Command::InspectFrames { .. }
@@ -266,12 +283,10 @@ mod tests {
 
     #[test]
     fn unimplemented_commands_fail_loudly_without_success_text() {
-        for c in [Command::Devices, Command::Run] {
-            let (code, out, err) = run_cmd(c);
-            assert_eq!(code, EXIT_NOT_IMPLEMENTED);
-            assert!(out.is_empty());
-            assert!(err.contains("not implemented"));
-        }
+        let (code, out, err) = run_cmd(Command::Devices);
+        assert_eq!(code, EXIT_NOT_IMPLEMENTED);
+        assert!(out.is_empty());
+        assert!(err.contains("not implemented"));
     }
 
     #[test]

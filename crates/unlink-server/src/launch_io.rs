@@ -15,16 +15,12 @@ use std::time::{Duration, Instant};
 
 use crate::control_session::{ControlSession, Failure, Notice, Output, Timeouts};
 use crate::correlator::{Correlator, Verdict};
-use crate::listener::{Conn, NetEvent, close, spawn_acceptor, spawn_reader};
+use crate::listener::{Conn, NetEvent, close, next_socket_id, spawn_acceptor, spawn_reader};
 use unlink_proto::media::Image;
 use unlink_proto::slice::SliceKey;
 
 /// First byte of the headset's raw client socket: the built-in frame class.
 const RAW_FIRST_BYTE: u8 = 0x10;
-
-/// Launch sockets get ids above any pairing socket, so late events from the pairing readers
-/// (which share the channel) can never match a launch socket.
-const LAUNCH_ID_BASE: u64 = 1 << 32;
 
 /// Frames seen on topic channels, keyed by `(class, channel)`.
 pub type TopicCounts = BTreeMap<(u8, u8), u64>;
@@ -66,7 +62,6 @@ pub fn run_launch(
     let mut conns: HashMap<u64, Conn> = HashMap::new();
     let mut correlator = Correlator::expecting(correlator_timeout_ms, RAW_FIRST_BYTE);
     let mut active: Option<Active> = None;
-    let mut next_id = LAUNCH_ID_BASE;
     let mut outcome: Option<LaunchOutcome> = None;
     let (mut last_summary, mut last_counts) = (0u64, BTreeMap::new());
 
@@ -107,8 +102,7 @@ pub fn run_launch(
                 if active.is_some() {
                     let _ = stream.shutdown(Shutdown::Both);
                 } else {
-                    let id = next_id;
-                    next_id += 1;
+                    let id = next_socket_id();
                     spawn_reader(id, &stream, tx.clone());
                     conns.insert(
                         id,

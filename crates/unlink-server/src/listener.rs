@@ -41,6 +41,14 @@ pub enum Outcome {
 
 const MAX_POLL: Duration = Duration::from_millis(250);
 
+static NEXT_SOCKET_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A socket id unique across every pairing and launch attempt in this process, so a late event
+/// from an earlier attempt's reader thread can never match a newer socket.
+pub(crate) fn next_socket_id() -> u64 {
+    NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 pub(crate) struct Conn {
     pub(crate) stream: TcpStream,
     /// Bytes received before the connection was paired into a session.
@@ -99,7 +107,6 @@ pub fn run_pairing_held<E: InviteOkEncoder>(
     let mut conns: HashMap<u64, Conn> = HashMap::new();
     let mut correlator = Correlator::new(correlator_timeout_ms);
     let mut active: Option<Active<E>> = None;
-    let mut next_id = 1u64;
     let mut outcome: Option<Outcome> = None;
 
     while outcome.is_none() {
@@ -137,8 +144,7 @@ pub fn run_pairing_held<E: InviteOkEncoder>(
                 if active.is_some() {
                     let _ = stream.shutdown(Shutdown::Both);
                 } else {
-                    let id = next_id;
-                    next_id += 1;
+                    let id = next_socket_id();
                     spawn_reader(id, &stream, tx.clone());
                     conns.insert(
                         id,

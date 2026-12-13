@@ -1,16 +1,20 @@
-//! `unlink pair`: advertise, accept the headset's two sockets, run the pairing
-//! driver, and show the confirmation code for the user to compare.
+//! `unlink pair` and `unlink run`: advertise, accept the headset's two sockets, run the pairing
+//! driver, then serve the launch connection.
 //!
-//! Pairing can complete end to end against a simulated headset (see
-//! `tests/split_relay.rs`). Against a real headset it is unverified: the
-//! `InviteOk` bytes and the Pairing-after-confirmation ordering are untested on
-//! hardware, so a failure there is expected to be informative, not a bug report.
+//! `pair` is the first-time flow: the user compares the code and types `y`. `run` needs a stored
+//! trust record, requires the headset's certificate to match it (a changed certificate is fatal,
+//! not retried), confirms the code on the PC side automatically because that certificate is
+//! already trusted, and repeats attempts under a bounded-backoff supervisor until interrupted.
+//! Each `run` attempt performs a fresh pairing handshake, which is all this server knows how to
+//! do: how a paired headset would reconnect without one is not established in the protocol notes.
+//!
+//! Verified end to end on one headset for `pair`; `run` is unverified on hardware.
 
 use std::io::{BufRead, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use unlink_tls::Randomness;
 
@@ -19,11 +23,18 @@ use crate::discovery::{Advertisement, Responder};
 use crate::identity::load_or_create;
 use crate::listener::{NetEvent, Outcome, run_pairing_held};
 use crate::mdns_io::{MulticastSocket, serve};
-use crate::pairing_driver::{DriverConfig, Notice, OfficialInviteOk, PairingDriver};
-use crate::pairing_machine::{Secret64, Timeouts};
+use crate::pairing_driver::{DriverConfig, DriverFailure, Notice, OfficialInviteOk, PairingDriver};
+use crate::pairing_machine::{Failure as PairFailure, Secret64, Timeouts};
+use crate::supervisor::{Attempt, Ending, Policy, supervise};
 use crate::trust::{Slot, TrustRecord, TrustStore, open_raw_store};
 use unlink_proto::media::Image;
 use unlink_proto::slice::SliceKey;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Pair,
+    Run,
+}
 
 fn now_unix() -> i64 {
     SystemTime::now()
@@ -31,14 +42,25 @@ fn now_unix() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-pub fn pair(
-    address: Ipv4Addr,
-    port: u16,
-    launch_port: u16,
-    test_image: Option<&std::path::Path>,
-    out: &mut impl Write,
-    err: &mut impl Write,
-) -> u8 {
+/// Where to listen and what to show, shared by `pair` and `run`.
+#[derive(Debug)]
+pub struct Options<'a> {
+    pub address: Ipv4Addr,
+    pub port: u16,
+    pub launch_port: u16,
+    pub test_image: Option<&'a std::path::Path>,
+}
+
+pub fn pair(opts: &Options, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    start(Mode::Pair, opts, out, err)
+}
+
+pub fn run(opts: &Options, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    start(Mode::Run, opts, out, err)
+}
+
+fn start(mode: Mode, opts: &Options, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    let address = opts.address;
     if address.is_unspecified()
         || address.is_loopback()
         || address.is_multicast()
@@ -50,7 +72,7 @@ pub fn pair(
         );
         return EXIT_INVALID_INPUT;
     }
-    match run(address, port, launch_port, test_image, out) {
+    match serve_all(mode, opts, out) {
         Ok(code) => code,
         Err(msg) => {
             let _ = writeln!(err, "error: {msg}");
@@ -59,14 +81,23 @@ pub fn pair(
     }
 }
 
-fn run(
-    address: Ipv4Addr,
-    port: u16,
-    launch_port: u16,
-    test_image: Option<&std::path::Path>,
-    out: &mut impl Write,
-) -> Result<u8, String> {
-    let image = test_image
+/// Everything an attempt needs that outlives it.
+struct Context {
+    listener: TcpListener,
+    launch_listener: TcpListener,
+    launch_bound: u16,
+    tx: mpsc::Sender<NetEvent>,
+    rx: mpsc::Receiver<NetEvent>,
+    trust: TrustStore,
+    trusted: Option<[u8; 32]>,
+    identity_key: Vec<u8>,
+    image: Option<Image>,
+}
+
+fn serve_all(mode: Mode, opts: &Options, out: &mut impl Write) -> Result<u8, String> {
+    let (address, port, launch_port) = (opts.address, opts.port, opts.launch_port);
+    let image = opts
+        .test_image
         .map(|p| {
             let bytes = std::fs::read(p).map_err(|e| format!("cannot read the test image: {e}"))?;
             unlink_proto::media::split_annex_b(&bytes).map_err(|e| format!("test image: {e}"))
@@ -84,6 +115,9 @@ fn run(
     let trusted = crate::trust::SecretStore::load(&trust)
         .map_err(|e| e.to_string())?
         .map(|r| r.client_fingerprint);
+    if mode == Mode::Run && trusted.is_none() {
+        return Err("no headset is paired yet; run `unlink pair` first".into());
+    }
     let identity_key = {
         // Validate the identity up front so a storage problem fails before anything is advertised.
         let id = load_or_create(key_store.as_ref(), now_unix()).map_err(|e| e.to_string())?;
@@ -124,7 +158,7 @@ fn run(
         })
         .map_err(|e| format!("cannot install the interrupt handler: {e}"))?;
     }
-    {
+    if mode == Mode::Pair {
         let tx = tx.clone();
         std::thread::spawn(move || {
             for line in std::io::stdin().lock().lines().map_while(Result::ok) {
@@ -146,9 +180,79 @@ fn run(
     );
     let _ = out.flush();
 
+    let ctx = Context {
+        listener,
+        launch_listener,
+        launch_bound,
+        tx,
+        rx,
+        trust,
+        trusted,
+        identity_key,
+        image,
+    };
+    let result = match mode {
+        Mode::Pair => match attempt(&ctx, mode, out)? {
+            Attempt::Failed(m) | Attempt::Fatal(m) => Err(m),
+            Attempt::Served | Attempt::Cancelled => Ok(0),
+        },
+        Mode::Run => {
+            let out = std::cell::RefCell::new(&mut *out);
+            let mut error = None;
+            let ending = supervise(
+                Policy::default(),
+                &mut || match attempt(&ctx, mode, &mut *out.borrow_mut()) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        error = Some(e);
+                        Attempt::Cancelled
+                    }
+                },
+                &mut |ms| wait_unless_cancelled(&ctx.rx, ms),
+                &mut |m| {
+                    let _ = writeln!(out.borrow_mut(), "{m}");
+                },
+            );
+            match (error, ending) {
+                (Some(e), _) => Err(e),
+                (None, Ending::Cancelled) => {
+                    let _ = writeln!(out.borrow_mut(), "Stopped.");
+                    Ok(0)
+                }
+                (None, Ending::Fatal(m)) => Err(m),
+                (None, Ending::Exhausted { failures, last }) => Err(format!(
+                    "giving up after {failures} failed attempts in a row. Last problem: {last}"
+                )),
+            }
+        }
+    };
+    stop.store(true, Ordering::Relaxed);
+    let _ = advertiser.join();
+    result
+}
+
+/// Sleep up to `ms`, discarding stale network events; `false` if Ctrl-C arrived.
+fn wait_unless_cancelled(rx: &mpsc::Receiver<NetEvent>, ms: u64) -> bool {
+    let end = Instant::now() + Duration::from_millis(ms);
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        match rx.recv_timeout(left.min(Duration::from_millis(250))) {
+            Ok(NetEvent::Cancel) | Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+/// One pass: wait for a headset, pair, then serve its launch connection until it ends.
+fn attempt(ctx: &Context, mode: Mode, out: &mut impl Write) -> Result<Attempt, String> {
+    let listener = ctx.listener.try_clone().map_err(|e| e.to_string())?;
+    let launch_listener = ctx.launch_listener.try_clone().map_err(|e| e.to_string())?;
     let make = |now_ms: u64| {
-        let identity =
-            crate::identity::from_key(&identity_key, now_unix()).expect("key was validated above");
+        let identity = crate::identity::from_key(&ctx.identity_key, now_unix())
+            .expect("key was validated above");
         PairingDriver::new(
             DriverConfig {
                 identity,
@@ -158,8 +262,8 @@ fn run(
                     getrandom::fill(&mut v).expect("system randomness");
                     Secret64(v)
                 },
-                trusted_fingerprint: trusted,
-                launch_port: launch_bound,
+                trusted_fingerprint: ctx.trusted,
+                launch_port: ctx.launch_bound,
                 timeouts: Timeouts::default(),
                 tls_timeout_ms: 15_000,
             },
@@ -178,6 +282,16 @@ fn run(
                 "Headset sent its invitation (session type {session_type})."
             );
         }
+        Notice::ShowCode(code) if mode == Mode::Run => {
+            // The headset's certificate already matched the stored trust record, so the code
+            // check (which guards against an unknown party) adds nothing here.
+            let _ = writeln!(
+                out,
+                "Trusted headset: confirming on this PC automatically. Code on the headset: {}",
+                code.reveal()
+            );
+            let _ = ctx.tx.send(NetEvent::UserConfirmed);
+        }
         Notice::ShowCode(code) => {
             let _ = writeln!(
                 out,
@@ -187,48 +301,67 @@ fn run(
         }
         Notice::Paired(_) | Notice::Failed(_) => {}
     };
-    let result = run_pairing_held(listener, tx.clone(), &rx, 10_000, make, &mut shown);
+    let result = run_pairing_held(listener, ctx.tx.clone(), &ctx.rx, 10_000, make, &mut shown);
 
-    let code = match result.map_err(|e| format!("listener failed: {e}")) {
-        Ok((Outcome::Paired(p), held)) => {
+    match result.map_err(|e| format!("listener failed: {e}"))? {
+        (Outcome::Paired(p), held) => {
             let record = TrustRecord::from_outcome(&p, now_unix() as u64);
-            crate::trust::SecretStore::save(&trust, &record)
-                .map_err(|e| format!("paired, but the trust record could not be saved: {e}"))?;
-            let _ = writeln!(out, "Paired. Headset id {}.", record.short_fingerprint());
+            if mode == Mode::Pair {
+                crate::trust::SecretStore::save(&ctx.trust, &record)
+                    .map_err(|e| format!("paired, but the trust record could not be saved: {e}"))?;
+                let _ = writeln!(out, "Paired. Headset id {}.", record.short_fingerprint());
+            } else {
+                let _ = writeln!(
+                    out,
+                    "Connected to the trusted headset {}.",
+                    record.short_fingerprint()
+                );
+            }
             let _ = writeln!(
                 out,
                 "Waiting for the headset's launch connection (streaming is not implemented yet). Press Ctrl-C to stop."
             );
             let _ = out.flush();
-            let media = image.map(|i| (unlink_proto::media::media_key(&p.streaming_secret.0), i));
-            serve_launch(launch_listener, tx, &rx, media, out);
-            // Held open until the launch session ends: the headset closes its side as soon as ours
-            // does, and then no longer offers Launch.
+            let media = ctx
+                .image
+                .clone()
+                .map(|i| (unlink_proto::media::media_key(&p.streaming_secret.0), i));
+            let cancelled = serve_launch(launch_listener, ctx.tx.clone(), &ctx.rx, media, out);
+            // Held open until the launch session ends: the headset closes its side as soon as
+            // ours does, and then no longer offers Launch.
             for s in &held {
                 let _ = s.shutdown(std::net::Shutdown::Both);
             }
-            Ok(0)
+            Ok(if cancelled {
+                Attempt::Cancelled
+            } else {
+                Attempt::Served
+            })
         }
-        Ok((Outcome::Failed(f), _)) => Err(f.guidance()),
-        Ok((Outcome::Cancelled, _)) => {
-            let _ = writeln!(out, "Cancelled. Nothing was paired.");
-            Ok(0)
+        (Outcome::Failed(f), _) => Ok(match f {
+            DriverFailure::Pairing(PairFailure::CertificateMismatch) => Attempt::Fatal(
+                "the headset's certificate no longer matches the stored pairing. If you reset the headset, run `unlink forget` and pair again; if you did not, treat this as unexpected and do not pair.".into(),
+            ),
+            other => Attempt::Failed(other.guidance()),
+        }),
+        (Outcome::Cancelled, _) => {
+            if mode == Mode::Pair {
+                let _ = writeln!(out, "Cancelled. Nothing was paired.");
+            }
+            Ok(Attempt::Cancelled)
         }
-        Err(e) => Err(e),
-    };
-    stop.store(true, Ordering::Relaxed);
-    let _ = advertiser.join();
-    code
+    }
 }
 
-/// Run the raw launch connection after a successful pairing and report what happens.
+/// Run the raw launch connection after a successful pairing and report what happens. Returns
+/// `true` if the user cancelled.
 fn serve_launch(
     listener: TcpListener,
     tx: mpsc::Sender<NetEvent>,
     rx: &mpsc::Receiver<NetEvent>,
     media: Option<(SliceKey, Image)>,
     out: &mut impl Write,
-) {
+) -> bool {
     use crate::control_session::{Failure, Notice, Stage, Timeouts};
     use crate::launch_io::{LaunchOutcome, run_launch};
     let out = std::cell::RefCell::new(out);
@@ -277,12 +410,11 @@ fn serve_launch(
         &mut on_notice,
         &mut on_topics,
     ) {
-        Ok(LaunchOutcome::Cancelled) => {
-            let _ = writeln!(out.borrow_mut(), "Stopped.");
-        }
-        Ok(LaunchOutcome::Ended(_)) => {}
+        Ok(LaunchOutcome::Cancelled) => true,
+        Ok(LaunchOutcome::Ended(_)) => false,
         Err(e) => {
             let _ = writeln!(out.borrow_mut(), "error: launch listener failed: {e}");
+            false
         }
     }
 }
