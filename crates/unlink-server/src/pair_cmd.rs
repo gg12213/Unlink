@@ -11,15 +11,18 @@
 //! Verified end to end on one headset for `pair`; `run` is unverified on hardware.
 
 use std::io::{BufRead, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use unlink_tls::Randomness;
 
+use crate::cli::SessionArgs;
 use crate::commands::{EXIT_INVALID_INPUT, EXIT_RUNTIME};
+use crate::control_session::{Media, Video};
 use crate::discovery::{Advertisement, Responder};
+use crate::encoder::{EncoderConfig, LiveVideo, default_ffmpeg};
 use crate::identity::load_or_create;
 use crate::listener::{NetEvent, Outcome, run_pairing_held};
 use crate::mdns_io::{MulticastSocket, serve};
@@ -28,7 +31,6 @@ use crate::pairing_machine::{Failure as PairFailure, Secret64, Timeouts};
 use crate::supervisor::{Attempt, Ending, Policy, supervise};
 use crate::trust::{Slot, TrustRecord, TrustStore, open_raw_store};
 use unlink_proto::media::Image;
-use unlink_proto::slice::SliceKey;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -42,26 +44,15 @@ fn now_unix() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Where to listen and what to show, shared by `pair` and `run`.
-#[derive(Debug)]
-pub struct Options<'a> {
-    pub address: Ipv4Addr,
-    pub port: u16,
-    pub launch_port: u16,
-    pub test_image: Option<&'a std::path::Path>,
-    /// Print head pose (once a second) and controller button changes while streaming.
-    pub show_tracking: bool,
-}
-
-pub fn pair(opts: &Options, out: &mut impl Write, err: &mut impl Write) -> u8 {
+pub fn pair(opts: &SessionArgs, out: &mut impl Write, err: &mut impl Write) -> u8 {
     start(Mode::Pair, opts, out, err)
 }
 
-pub fn run(opts: &Options, out: &mut impl Write, err: &mut impl Write) -> u8 {
+pub fn run(opts: &SessionArgs, out: &mut impl Write, err: &mut impl Write) -> u8 {
     start(Mode::Run, opts, out, err)
 }
 
-fn start(mode: Mode, opts: &Options, out: &mut impl Write, err: &mut impl Write) -> u8 {
+fn start(mode: Mode, opts: &SessionArgs, out: &mut impl Write, err: &mut impl Write) -> u8 {
     let address = opts.address;
     if address.is_unspecified()
         || address.is_loopback()
@@ -93,26 +84,69 @@ struct Context {
     trust: TrustStore,
     trusted: Option<[u8; 32]>,
     identity_key: Vec<u8>,
-    image: Option<Image>,
+    video: Option<Source>,
+    fps: u32,
     show_tracking: bool,
 }
 
-fn serve_all(mode: Mode, opts: &Options, out: &mut impl Write) -> Result<u8, String> {
-    let (address, port, launch_port) = (opts.address, opts.port, opts.launch_port);
-    let image = opts
-        .test_image
-        .map(|p| {
-            let bytes = std::fs::read(p).map_err(|e| format!("cannot read the test image: {e}"))?;
-            unlink_proto::media::split_annex_b(&bytes).map_err(|e| format!("test image: {e}"))
-        })
-        .transpose()?;
-    if let Some(i) = &image {
+/// The picture source chosen on the command line, living for the whole run.
+enum Source {
+    Still(Image),
+    Live(LiveVideo),
+}
+
+impl Source {
+    /// This attempt's media: the key comes from this attempt's pairing secret.
+    fn media(&self, secret: &[u8; 64], fps: u32) -> Media {
+        let key = unlink_proto::media::media_key(secret);
+        match self {
+            Source::Still(image) => Media {
+                key,
+                video: Video::Still(image.clone()),
+                fps: 15,
+            },
+            Source::Live(live) => Media {
+                key,
+                video: Video::Live(live.source()),
+                fps,
+            },
+        }
+    }
+}
+
+fn load_source(opts: &SessionArgs, out: &mut impl Write) -> Result<Option<Source>, String> {
+    if let Some(p) = &opts.test_image {
+        let bytes = std::fs::read(p).map_err(|e| format!("cannot read the test image: {e}"))?;
+        let image =
+            unlink_proto::media::split_annex_b(&bytes).map_err(|e| format!("test image: {e}"))?;
         let _ = writeln!(
             out,
             "Test image loaded ({} bytes of picture data); it will be sent after launch.",
-            i.video.len()
+            image.video.len()
         );
+        return Ok(Some(Source::Still(image)));
     }
+    if opts.test_pattern {
+        let config = EncoderConfig {
+            ffmpeg: opts.ffmpeg.clone().unwrap_or_else(default_ffmpeg),
+            codec: opts.codec.clone(),
+            bitrate_mbps: opts.bitrate_mbps,
+            fps: opts.fps,
+        };
+        let live = LiveVideo::start(&config)?;
+        let _ = writeln!(
+            out,
+            "Test pattern: encoding live with {} at {} Mb/s, {} frames/s; it will be sent after launch.",
+            config.codec, config.bitrate_mbps, config.fps
+        );
+        return Ok(Some(Source::Live(live)));
+    }
+    Ok(None)
+}
+
+fn serve_all(mode: Mode, opts: &SessionArgs, out: &mut impl Write) -> Result<u8, String> {
+    let (address, port, launch_port) = (opts.address, opts.port, opts.launch_port);
+    let video = load_source(opts, out)?;
     let key_store = open_raw_store(Slot::ServerKey).map_err(|e| e.to_string())?;
     let trust = TrustStore(open_raw_store(Slot::Trust).map_err(|e| e.to_string())?);
     let trusted = crate::trust::SecretStore::load(&trust)
@@ -192,7 +226,8 @@ fn serve_all(mode: Mode, opts: &Options, out: &mut impl Write) -> Result<u8, Str
         trust,
         trusted,
         identity_key,
-        image,
+        video,
+        fps: opts.fps,
         show_tracking: opts.show_tracking,
     };
     let result = match mode {
@@ -326,10 +361,17 @@ fn attempt(ctx: &Context, mode: Mode, out: &mut impl Write) -> Result<Attempt, S
                 "Waiting for the headset's launch connection (streaming is not implemented yet). Press Ctrl-C to stop."
             );
             let _ = out.flush();
+            if let Some(Source::Live(live)) = &ctx.video {
+                if live.has_failed() {
+                    return Ok(Attempt::Fatal(
+                        "the video encoder (ffmpeg) stopped. Check that the chosen --codec works on this PC.".into(),
+                    ));
+                }
+            }
             let media = ctx
-                .image
-                .clone()
-                .map(|i| (unlink_proto::media::media_key(&p.streaming_secret.0), i));
+                .video
+                .as_ref()
+                .map(|v| v.media(&p.streaming_secret.0, ctx.fps));
             let cancelled = serve_launch(
                 launch_listener,
                 ctx.tx.clone(),
@@ -370,7 +412,7 @@ fn serve_launch(
     listener: TcpListener,
     tx: mpsc::Sender<NetEvent>,
     rx: &mpsc::Receiver<NetEvent>,
-    media: Option<(SliceKey, Image)>,
+    media: Option<Media>,
     show_tracking: bool,
     out: &mut impl Write,
 ) -> bool {
@@ -387,10 +429,10 @@ fn serve_launch(
                 let _ = writeln!(o, "Launch: clock synchronised.");
             }
             Notice::StillImageSent => {
-                let _ = writeln!(o, "Launch: test image sent.");
+                let _ = writeln!(o, "Launch: first picture sent.");
             }
             Notice::MeshSent => {
-                let _ = writeln!(o, "Launch: mesh sent; repeating the image at 15 frames/s.");
+                let _ = writeln!(o, "Launch: mesh sent; pictures follow.");
             }
             Notice::Input {
                 device,

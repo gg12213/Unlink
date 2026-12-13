@@ -257,7 +257,11 @@ fn the_still_image_arrives_decryptable_after_the_headset_completes_startup() {
             &rx,
             5_000,
             Timeouts::default(),
-            Some((media_key(&secret), image)),
+            Some(unlink_server::control_session::Media {
+                key: media_key(&secret),
+                video: unlink_server::control_session::Video::Still(image),
+                fps: 15,
+            }),
             &mut |_| {},
             &mut |_| {},
         )

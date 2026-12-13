@@ -10,6 +10,7 @@ pub mod commands;
 pub mod control_session;
 pub mod correlator;
 pub mod discovery;
+pub mod encoder;
 pub mod identity;
 pub mod launch_io;
 pub mod listener;

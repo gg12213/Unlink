@@ -159,6 +159,40 @@ impl Default for Timeouts {
     }
 }
 
+/// What to show once the headset is ready.
+pub enum Video {
+    /// One picture, repeated.
+    Still(Image),
+    /// A live source, polled when a frame is due (`None` repeats the last picture).
+    Live(Box<dyn FnMut() -> Option<Image> + Send>),
+}
+
+impl std::fmt::Debug for Video {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Video::Still(_) => "Video::Still",
+            Video::Live(_) => "Video::Live",
+        })
+    }
+}
+
+/// Video to send: the media key (from this run's pairing), the pictures and the frame rate.
+#[derive(Debug)]
+pub struct Media {
+    pub key: SliceKey,
+    pub video: Video,
+    pub fps: u32,
+}
+
+/// A producer of encoded pictures (a live encoder behind a closure). Never `Debug`-printed.
+struct FrameSource(Box<dyn FnMut() -> Option<Image> + Send>);
+
+impl std::fmt::Debug for FrameSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FrameSource")
+    }
+}
+
 #[derive(Debug)]
 pub struct ControlSession {
     stage: Stage,
@@ -184,12 +218,16 @@ pub struct ControlSession {
     /// `(round trip, offset)` per accepted Echo reply, newest last; offset is headset clock minus ours.
     clock_samples: Vec<(i64, i64)>,
     pending_echo: Option<(u32, i64)>,
-    media: Option<(SliceKey, Image)>,
+    media_key: Option<SliceKey>,
+    /// The picture sent next (and repeated until the source supplies a newer one).
+    current: Option<Image>,
+    source: Option<FrameSource>,
     video_due: Option<u64>,
     video_started: bool,
     frame_index: u64,
     slice_seq: u32,
     next_frame_at: u64,
+    frame_interval_ns: u64,
 }
 
 impl ControlSession {
@@ -222,18 +260,43 @@ impl ControlSession {
             ripc_seq: 0,
             clock_samples: Vec::new(),
             pending_echo: None,
-            media: None,
+            media_key: None,
+            current: None,
+            source: None,
             video_due: None,
             video_started: false,
             frame_index: 0,
             slice_seq: 0,
             next_frame_at: 0,
+            frame_interval_ns: FRAME_INTERVAL_NS,
         }
     }
 
     /// Send one still image on the video topic shortly after the RUNTIMEIPC exchange completes.
     pub fn with_still_image(mut self, key: SliceKey, image: Image) -> Self {
-        self.media = Some((key, image));
+        self.media_key = Some(key);
+        self.current = Some(image);
+        self
+    }
+
+    /// Configure video from a [`Media`] description.
+    pub fn with_media(self, media: Media) -> Self {
+        let mut s = match media.video {
+            Video::Still(image) => self.with_still_image(media.key, image),
+            Video::Live(source) => self.with_frame_source(media.key, source),
+        };
+        s.frame_interval_ns = 1_000_000_000 / u64::from(media.fps.clamp(1, 240));
+        s
+    }
+
+    /// Send frames from `source` (polled when a frame is due; `None` repeats the last picture).
+    pub fn with_frame_source(
+        mut self,
+        key: SliceKey,
+        source: Box<dyn FnMut() -> Option<Image> + Send>,
+    ) -> Self {
+        self.media_key = Some(key);
+        self.source = Some(FrameSource(source));
         self
     }
 
@@ -527,7 +590,7 @@ impl ControlSession {
         let ids = ripc::negotiate(&self.local_caps, peer);
         self.ripc_confirmed = true;
         self.video_due = self
-            .media
+            .media_key
             .is_some()
             .then(|| now.saturating_add(VIDEO_DELAY_NS));
         self.send_ripc(KIND_CONFIRM, Capabilities::ids_only(ids), out);
@@ -573,7 +636,12 @@ impl ControlSession {
         if now < due || (self.video_started && now < self.next_frame_at) {
             return;
         }
-        let Some((key, image)) = self.media.as_ref() else {
+        if let Some(source) = self.source.as_mut() {
+            if let Some(next) = (source.0)() {
+                self.current = Some(next);
+            }
+        }
+        let (Some(key), Some(image)) = (self.media_key.as_ref(), self.current.as_ref()) else {
             return;
         };
         let first = !self.video_started;
@@ -615,10 +683,10 @@ impl ControlSession {
                 self.frame_index = frame_index;
                 self.video_started = true;
                 self.next_frame_at =
-                    if now.saturating_sub(self.next_frame_at) >= FRAME_INTERVAL_NS || first {
-                        now.saturating_add(FRAME_INTERVAL_NS)
+                    if now.saturating_sub(self.next_frame_at) >= self.frame_interval_ns || first {
+                        now.saturating_add(self.frame_interval_ns)
                     } else {
-                        self.next_frame_at + FRAME_INTERVAL_NS
+                        self.next_frame_at + self.frame_interval_ns
                     };
                 if first {
                     out.notices.push(Notice::StillImageSent);
@@ -1179,6 +1247,48 @@ mod tests {
         assert!(
             s.tick(now + 10 * MS).to_peer.is_empty(),
             "paced, not flooding"
+        );
+    }
+
+    #[test]
+    fn a_live_source_supplies_each_picture_and_sets_the_frame_rate() {
+        let secret = [7u8; 64];
+        let key = media::media_key(&secret);
+        let mut n = 0u8;
+        let source: Box<dyn FnMut() -> Option<Image> + Send> = Box::new(move || {
+            n += 1;
+            // The encoder is slow: no picture on every third poll, so the last one repeats.
+            (n % 3 != 0).then(|| Image {
+                config: tiny_image().config,
+                video: vec![n; 16],
+            })
+        });
+        let mut s = ControlSession::new(Timeouts::default(), 0).with_media(Media {
+            key: media::media_key(&secret),
+            video: Video::Live(source),
+            fps: 30,
+        });
+        let sent = handshake(&mut s);
+        let origin = probe_origin(&sent);
+        s.on_bytes(20 * MS, &quest(4, MessageType::Echo, vec![]));
+        let theirs = origin + 5 * MS as i64;
+        s.on_bytes(25 * MS, &echo_reply(1, origin, theirs, theirs));
+        s.on_bytes(30 * MS, &headset_offer(0));
+        let mut now = 2030 * MS;
+        let first = decrypt_slices(&topic_frames(&s.tick(now).to_peer), &key);
+        assert_eq!(first[3].1, vec![1u8; 16], "first picture");
+        let mut pictures = Vec::new();
+        for _ in 0..4 {
+            now += 34 * MS;
+            let f = decrypt_slices(&topic_frames(&s.tick(now).to_peer), &key);
+            assert_eq!(f.len(), 3, "one frame per 33 ms");
+            pictures.push(f[2].1[0]);
+        }
+        // Polls 2, 3 (none: repeats), 4, 5: pictures 2, 2, 4, 5.
+        assert_eq!(pictures, [2, 2, 4, 5]);
+        assert!(
+            s.tick(now + 10 * MS).to_peer.is_empty(),
+            "not before the next frame"
         );
     }
 

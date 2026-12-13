@@ -36,28 +36,50 @@ impl LogLevel {
     }
 }
 
+/// Options shared by `pair` and `run`.
+#[derive(Debug, clap::Args, PartialEq, Eq)]
+pub struct SessionArgs {
+    /// This PC's IPv4 address on the headset's network.
+    #[arg(long)]
+    pub address: std::net::Ipv4Addr,
+    /// Port to listen on (default: a free port chosen by the OS, advertised to the headset).
+    #[arg(long, default_value_t = 0)]
+    pub port: u16,
+    /// Port for the launch connection the headset opens after pairing.
+    #[arg(long, default_value_t = 52161)]
+    pub launch_port: u16,
+    /// After launch, show this HEVC still image (Annex B `.hevc`, 1920x1088, with parameter sets
+    /// and an IDR picture) on the headset. Diagnostic.
+    #[arg(long, conflicts_with = "test_pattern")]
+    pub test_image: Option<std::path::PathBuf>,
+    /// After launch, stream a moving test pattern encoded live by ffmpeg. Diagnostic.
+    #[arg(long)]
+    pub test_pattern: bool,
+    /// Path to ffmpeg for `--test-pattern`.
+    #[arg(long, env = "UNLINK_FFMPEG")]
+    pub ffmpeg: Option<std::path::PathBuf>,
+    /// ffmpeg HEVC encoder for `--test-pattern` (hevc_nvenc, hevc_amf, hevc_qsv, libx265, ...).
+    #[arg(long, default_value = "hevc_nvenc")]
+    pub codec: String,
+    /// Video bit rate in Mb/s for `--test-pattern`.
+    #[arg(long, default_value_t = 20)]
+    pub bitrate_mbps: u32,
+    /// Frames per second for `--test-pattern`.
+    #[arg(long, default_value_t = 30)]
+    pub fps: u32,
+    /// Print head pose and controller button changes (raw bits) while streaming.
+    #[arg(long)]
+    pub show_tracking: bool,
+}
+
 #[derive(Debug, Subcommand, PartialEq, Eq)]
 pub enum Command {
     /// List headsets seen on the local network (not available: headsets do not advertise).
     Devices,
     /// Pair with a headset, confirming the on-screen code.
     Pair {
-        /// This PC's IPv4 address on the headset's network.
-        #[arg(long)]
-        address: std::net::Ipv4Addr,
-        /// Port to listen on (default: a free port chosen by the OS, advertised to the headset).
-        #[arg(long, default_value_t = 0)]
-        port: u16,
-        /// Port for the launch connection the headset opens after pairing (default 52161).
-        #[arg(long, default_value_t = 52161)]
-        launch_port: u16,
-        /// After launch, show this HEVC still image (an Annex B `.hevc` file with parameter sets and
-        /// an IDR picture) on the headset. Diagnostic; no video encoder is involved.
-        #[arg(long)]
-        test_image: Option<std::path::PathBuf>,
-        /// Print head pose and controller button changes (raw bits) while streaming.
-        #[arg(long)]
-        show_tracking: bool,
+        #[command(flatten)]
+        session: SessionArgs,
     },
     /// Show the paired headset and the current connection stage.
     Status,
@@ -66,21 +88,8 @@ pub enum Command {
     /// Wait for the paired headset, confirm it on this PC automatically, and serve its session.
     /// Repeats with bounded backoff until interrupted. Requires `unlink pair` first.
     Run {
-        /// This PC's IPv4 address on the headset's network.
-        #[arg(long)]
-        address: std::net::Ipv4Addr,
-        /// Port to listen on (default: a free port chosen by the OS, advertised to the headset).
-        #[arg(long, default_value_t = 0)]
-        port: u16,
-        /// Port for the launch connection the headset opens after pairing (default 52161).
-        #[arg(long, default_value_t = 52161)]
-        launch_port: u16,
-        /// Show this HEVC still image (see `pair --test-image`) once the headset launches.
-        #[arg(long)]
-        test_image: Option<std::path::PathBuf>,
-        /// Print head pose and controller button changes (raw bits) while streaming.
-        #[arg(long)]
-        show_tracking: bool,
+        #[command(flatten)]
+        session: SessionArgs,
     },
     /// Advertise this PC to headsets over mDNS until interrupted (diagnostic).
     /// Only advertises: nothing accepts connections yet, so a headset that selects it will fail.

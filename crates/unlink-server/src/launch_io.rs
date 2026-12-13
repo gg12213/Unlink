@@ -16,8 +16,6 @@ use std::time::{Duration, Instant};
 use crate::control_session::{ControlSession, Failure, Notice, Output, Timeouts};
 use crate::correlator::{Correlator, Verdict};
 use crate::listener::{Conn, NetEvent, close, next_socket_id, spawn_acceptor, spawn_reader};
-use unlink_proto::media::Image;
-use unlink_proto::slice::SliceKey;
 
 /// First byte of the headset's raw client socket: the built-in frame class.
 const RAW_FIRST_BYTE: u8 = 0x10;
@@ -50,7 +48,7 @@ pub fn run_launch(
     rx: &Receiver<NetEvent>,
     correlator_timeout_ms: u64,
     timeouts: Timeouts,
-    mut media: Option<(SliceKey, Image)>,
+    mut media: Option<crate::control_session::Media>,
     on_notice: &mut dyn FnMut(&Notice),
     on_topics: &mut dyn FnMut(&TopicCounts),
 ) -> io::Result<LaunchOutcome> {
@@ -202,7 +200,7 @@ fn start_session(
     conns: &mut HashMap<u64, Conn>,
     active: &mut Option<Active>,
     timeouts: Timeouts,
-    media: &mut Option<(SliceKey, Image)>,
+    media: &mut Option<crate::control_session::Media>,
     now_ns: u64,
 ) -> Option<Output> {
     let Verdict::Paired { client, server } = verdict else {
@@ -219,8 +217,8 @@ fn start_session(
         .get_mut(&client)
         .map(|c| std::mem::take(&mut c.pending))
         .unwrap_or_default();
-    if let Some((key, image)) = media.take() {
-        session = session.with_still_image(key, image);
+    if let Some(m) = media.take() {
+        session = session.with_media(m);
     }
     let out = session.on_bytes(now_ns, &buffered);
     *active = Some(Active {
