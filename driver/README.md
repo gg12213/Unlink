@@ -58,7 +58,8 @@ Edit `resources/settings/default.vrsettings` in the installed driver folder (res
 | `pose_age_compensation` | 1.0 | 0 to 1: how much of a sample's age SteamVR is told to extrapolate over. |
 | `intra_only` | 0 | 1: every picture a keyframe (the safe, low-quality mode that was verified first). 0: predicted pictures, far more efficient; this ran on the headset at 3840x2080 without being reported broken. |
 | `min_qp` | 14 | Starting quality floor (lower is sharper, 0 to 51). A picture over the 255,000-byte limit raises it by 2 to 4 and rebuilds the encoder, so each scene settles at the lowest floor that fits; with `intra_only` 1 it is fixed (use 36). |
-| `render_pose_age_ms` | 8 | How old the head pose echoed with each picture is. SteamVR renders with a pose from before the picture is presented, and the headset reprojects from the echoed pose, so 0 (newest) makes the picture wobble when the head moves. Try 4 to 20 and keep what looks steadiest. |
+| `render_lead_ms` | 20 | SteamVR renders each picture for a moment a little in the future, using the head velocity the driver gave it. The pose sent back with each picture is moved the same distance ahead (scaled by `head_prediction_gain`), so the headset corrects the right amount. Too small or too large makes the picture swim when the head moves; try 10 to 40. |
+| `render_pose_age_ms` | 0 | Older head pose to start from (ms). Normally 0. |
 | `fps`, `bitrate_mbps` | 72, 100 | Frame rate (also announced as the display refresh rate; match the server's `--refresh-hz`) and encoder bitrate. |
 | `eye_width`, `eye_height` | 1920, 2080 | Picture size per eye (the stream is both eyes side by side). Rounded to 16. The headset's panel is 2064x2208 per eye; the official client at its highest setting sends about 2700x2900 per eye. Larger costs GPU time. |
 
@@ -89,12 +90,3 @@ Floor height and play-area offsets are expected to need manual adjustment.
 
 The OpenVR header is from Valve's OpenVR SDK (BSD 3-clause); see `LICENSE.openvr`.
 
-## Unlink page in the SteamVR dashboard
-
-While SteamVR runs, the dashboard (the menu opened with the left three-lines button) has an
-"Unlink" tab. It edits, live: render pose age, head and controller prediction, floor height, and
-shows or hides the performance panel. Values are also saved to the `driver_unlink` settings so they
-survive a restart. Picture size, frame rate, bit rate and the quality floor are shown there but are
-read when SteamVR starts, so they are changed in `default.vrsettings` or the SteamVR settings file.
-It is drawn by `unlink_overlay.exe` (`driver/overlay/`); the button layout is unit tested
-(`settings_model_test`), but the page has not been seen inside SteamVR.

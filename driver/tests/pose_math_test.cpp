@@ -93,6 +93,30 @@ int main() {
         for (int i = 10; i < 2000; ++i) h.push(int64_t(i) * 1000, ulnk::link::HeadEntry{});  // wraps
         CHECK(h.at(1999000).pose.position[0] == 0.f);
     }
+    {
+        // Moving 1 m/s along x and turning 1 rad/s about y, sampled every 5 ms on a 1 kHz clock.
+        ulnk::device::HeadHistory h;
+        for (int i = 0; i <= 20; ++i) {
+            ulnk::link::HeadEntry e;
+            e.valid = true;
+            const double t = i * 0.005;
+            e.pose.time_ns = int64_t(i) * 5'000'000;
+            e.pose.position[0] = float(t);
+            e.pose.orientation[1] = float(std::sin(t / 2));
+            e.pose.orientation[3] = float(std::cos(t / 2));
+            h.push(e.pose.time_ns, e);
+        }
+        const auto p = h.predicted(100'000'000, 20'000'000, 1.0);
+        CHECK(std::fabs(p.pose.position[0] - 0.12f) < 1e-3f);                 // 0.1 m + 20 ms at 1 m/s
+        CHECK(std::fabs(p.pose.orientation[1] - float(std::sin(0.06))) < 1e-3f);  // 0.1 rad + 0.02 rad, half-angle
+        CHECK(std::fabs(p.pose.position[0] - h.predicted(100'000'000, 20'000'000, 0.5).pose.position[0] - 0.01f) < 1e-3f);
+        CHECK(h.predicted(100'000'000, 0, 1.0).pose.position[0] == h.at(100'000'000).pose.position[0]);
+        ulnk::device::HeadHistory one;
+        ulnk::link::HeadEntry e;
+        e.valid = true;
+        one.push(1, e);
+        CHECK(one.predicted(1, 20'000'000, 1.0).valid);  // no older sample: unchanged
+    }
 
     return failures == 0 ? 0 : 1;
 }

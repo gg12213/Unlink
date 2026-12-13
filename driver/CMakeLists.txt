@@ -23,15 +23,12 @@ add_test(NAME target_test COMMAND target_test)
 # The performance panel, drawn by a small overlay application the driver starts. The import
 # library for SteamVR's openvr_api.dll is generated from a list of its exports, so no binary is
 # kept in the repository; the DLL itself is found in SteamVR's folder at run time.
-add_library(overlay_render STATIC overlay/overlay_render.cpp overlay/settings_model.cpp)
+add_library(overlay_render STATIC overlay/overlay_render.cpp)
 target_include_directories(overlay_render PUBLIC src overlay)
 target_link_libraries(overlay_render PUBLIC gdi32 user32)
 add_executable(overlay_render_test tests/overlay_render_test.cpp)
 target_link_libraries(overlay_render_test PRIVATE overlay_render)
 add_test(NAME overlay_render_test COMMAND overlay_render_test)
-add_executable(settings_model_test tests/settings_model_test.cpp)
-target_link_libraries(settings_model_test PRIVATE overlay_render)
-add_test(NAME settings_model_test COMMAND settings_model_test)
 
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/openvr_api.lib
   COMMAND ${CMAKE_AR} /nologo /def:${CMAKE_CURRENT_SOURCE_DIR}/overlay/openvr_api.def /machine:x64

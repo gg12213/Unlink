@@ -45,21 +45,11 @@ std::wstring find_runtime_bin() {
     return wide + L"\\bin\\win64";
 }
 
-// Opened for writing: the dashboard page edits `tuning` and `show`.
-ulnk::stats::Shared* open_stats(HANDLE& map) {
-    map = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, ulnk::stats::kMappingName);
+// Read only: the driver owns the numbers.
+const ulnk::stats::Shared* open_stats(HANDLE& map) {
+    map = OpenFileMappingW(FILE_MAP_READ, FALSE, ulnk::stats::kMappingName);
     if (!map) return nullptr;
-    return static_cast<ulnk::stats::Shared*>(MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(ulnk::stats::Shared)));
-}
-
-// Keeps the edited values for the next SteamVR start (the driver reads these keys at startup).
-void save_tuning(const ulnk::stats::Tuning& t) {
-    auto* settings = vr::VRSettings();
-    if (!settings) return;
-    settings->SetFloat("driver_unlink", "render_pose_age_ms", t.render_pose_age_ms);
-    settings->SetFloat("driver_unlink", "head_prediction_gain", t.head_prediction_gain);
-    settings->SetFloat("driver_unlink", "controller_prediction_gain", t.controller_prediction_gain);
-    settings->SetFloat("driver_unlink", "floor_offset_m", t.floor_offset_m);
+    return static_cast<const ulnk::stats::Shared*>(MapViewOfFile(map, FILE_MAP_READ, 0, 0, sizeof(ulnk::stats::Shared)));
 }
 
 }  // namespace
@@ -69,7 +59,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (!bin.empty()) SetDllDirectoryW(bin.c_str());
 
     HANDLE map = nullptr;
-    ulnk::stats::Shared* stats = nullptr;
+    const ulnk::stats::Shared* stats = nullptr;
     vr::IVRSystem* system = nullptr;
     // The driver starts this while SteamVR is still loading: keep trying until it is ready. The
     // driver's job object ends this process when SteamVR exits.
@@ -94,28 +84,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     vr::HmdMatrix34_t pose = {{{1, 0, 0, 0.f}, {0, 1, 0, -0.05f}, {0, 0, 1, -0.85f}}};  // in front, a little low
     vr::VROverlay()->SetOverlayTransformTrackedDeviceRelative(handle, vr::k_unTrackedDeviceIndex_Hmd, &pose);
 
-    // The Unlink page in the SteamVR dashboard: buttons that edit the live tuning values.
-    vr::VROverlayHandle_t dash = vr::k_ulOverlayHandleInvalid, dash_thumb = vr::k_ulOverlayHandleInvalid;
-    if (vr::VROverlay()->CreateDashboardOverlay("unlink.settings", "Unlink", &dash, &dash_thumb) == vr::VROverlayError_None) {
-        vr::VROverlay()->SetOverlayWidthInMeters(dash, 1.8f);
-        vr::VROverlay()->SetOverlayInputMethod(dash, vr::VROverlayInputMethod_Mouse);
-        const vr::HmdVector2_t scale = {{float(ulnk::overlay::kSettingsWidth), float(ulnk::overlay::kSettingsHeight)}};
-        vr::VROverlay()->SetOverlayMouseScale(dash, &scale);
-        std::vector<uint8_t> icon(size_t(64) * 64 * 4);
-        for (size_t i = 0; i < icon.size(); i += 4) {
-            icon[i] = 64;
-            icon[i + 1] = 201;
-            icon[i + 2] = 177;
-            icon[i + 3] = 255;
-        }
-        vr::VROverlay()->SetOverlayRaw(dash_thumb, icon.data(), 64, 64, 4);
-    } else {
-        dash = vr::k_ulOverlayHandleInvalid;
-    }
-    std::vector<uint8_t> settings_pixels(size_t(ulnk::overlay::kSettingsWidth) * ulnk::overlay::kSettingsHeight * 4);
-    uint32_t drawn_revision = ~0u;
-    bool drawn_connected = false;
-
     std::vector<uint8_t> pixels(size_t(ulnk::overlay::kPanelWidth) * ulnk::overlay::kPanelHeight * 4);
     bool visible = false;
     uint32_t last_sequence = ~0u;
@@ -127,35 +95,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         if (quit) {
             vr::VRSystem()->AcknowledgeQuit_Exiting();
             break;
-        }
-        if (dash != vr::k_ulOverlayHandleInvalid) {
-            bool changed = false;
-            vr::VREvent_t ev;
-            while (vr::VROverlay()->PollNextOverlayEvent(dash, &ev, sizeof(ev))) {
-                if (ev.eventType != vr::VREvent_MouseButtonDown || ev.data.mouse.button != vr::VRMouseButton_Left) continue;
-                if (stats->tuning.revision == 0) continue;  // the driver has not published its values yet
-                const auto action = ulnk::overlay::hit_test(ev.data.mouse.x, float(ulnk::overlay::kSettingsHeight) - ev.data.mouse.y);
-                ulnk::stats::Tuning t = stats->tuning;
-                uint32_t show = stats->show;
-                if (ulnk::overlay::apply(action, t, show)) {
-                    stats->show = show;
-                    if (std::memcmp(&t.render_pose_age_ms, &stats->tuning.render_pose_age_ms, sizeof(float) * 4) != 0) {
-                        std::memcpy(&stats->tuning.render_pose_age_ms, &t.render_pose_age_ms, sizeof(float) * 4);
-                        stats->tuning.revision += 1;
-                        save_tuning(t);
-                    }
-                    changed = true;
-                }
-            }
-            if (vr::VROverlay()->IsOverlayVisible(dash) &&
-                (changed || drawn_revision != stats->tuning.revision || drawn_connected != (stats->connected != 0))) {
-                ulnk::stats::Shared snapshot = *stats;
-                ulnk::overlay::render_settings(snapshot, settings_pixels.data());
-                vr::VROverlay()->SetOverlayRaw(dash, settings_pixels.data(), ulnk::overlay::kSettingsWidth,
-                                               ulnk::overlay::kSettingsHeight, 4);
-                drawn_revision = snapshot.tuning.revision;
-                drawn_connected = snapshot.connected != 0;
-            }
         }
         const bool want = stats->show != 0;
         if (want && (!visible || stats->sequence != last_sequence)) {

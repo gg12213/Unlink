@@ -340,7 +340,8 @@ public:
             g_eye_w = uint32_t(ew + 8) / 16 * 16;
             g_eye_h = uint32_t(eh + 8) / 16 * 16;
         }
-        render_pose_age_ms_.store(setting_float("render_pose_age_ms", 8.f, 0.f, 100.f));
+        render_pose_age_ms_.store(setting_float("render_pose_age_ms", 0.f, 0.f, 100.f));
+        render_lead_ms_ = setting_float("render_lead_ms", 20.f, 0.f, 60.f);
         floor_offset_ = setting_float("floor_offset_m", 1.6f, -3.f, 3.f);
         // Prediction. SteamVR extrapolates each pose from its timestamp to the moment of display
         // using the velocities given here, so noisy or too-large velocities overshoot. All of these
@@ -372,12 +373,6 @@ public:
             return vr::VRInitError_Driver_Failed;
         }
         if (stats_.start()) {
-            auto& tune = stats_.data()->tuning;
-            tune.render_pose_age_ms = render_pose_age_ms_.load();
-            tune.head_prediction_gain = head_gain_;
-            tune.controller_prediction_gain = controller_gain_;
-            tune.floor_offset_m = floor_offset_;
-            tune.revision = tuning_seen_ = 1;
             HMODULE self = nullptr;
             GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                reinterpret_cast<LPCWSTR>(&steady_ns), &self);
@@ -441,7 +436,8 @@ private:
         // The pose from `render_pose_age_ms` ago: SteamVR picked the pose it rendered with before
         // the picture reached Present. Tunable (driver settings) because it is measured by eye.
         const int64_t age = int64_t(double(render_pose_age_ms_.load()) * 1e6);
-        const auto entry = history_.at(int64_t(steady_ns()) - age);
+        const int64_t lead = int64_t(double(render_lead_ms_) * 1e6);
+        const auto entry = history_.predicted(int64_t(steady_ns()) - age, lead, head_gain_);
         return entry.valid ? entry : head_;
     }
 
@@ -470,24 +466,10 @@ private:
     float floor_offset_ = 0.f, controller_gain_ = 0.5f, head_gain_ = 0.7f, age_compensation_ = 1.f;
     dev::Motion head_motion_, left_motion_, right_motion_;
 
-    // Takes up values edited on the dashboard page (the overlay process bumps `revision`).
-    void sync_tuning() {
-        auto* shared = stats_.data();
-        if (!shared || shared->tuning.revision == tuning_seen_) return;
-        const auto t = shared->tuning;
-        tuning_seen_ = t.revision;
-        auto ok = [](float v, float lo, float hi) { return std::isfinite(v) && v >= lo && v <= hi; };
-        if (ok(t.render_pose_age_ms, 0.f, 100.f)) render_pose_age_ms_.store(t.render_pose_age_ms);
-        if (ok(t.head_prediction_gain, 0.f, 2.f)) head_gain_ = t.head_prediction_gain;
-        if (ok(t.controller_prediction_gain, 0.f, 2.f)) controller_gain_ = t.controller_prediction_gain;
-        if (ok(t.floor_offset_m, -3.f, 3.f)) floor_offset_ = t.floor_offset_m;
-    }
-
     void pose_loop() {
         uint32_t last_sequence = 0;
         bool have = false, lost = true;
         while (running_.load()) {
-            sync_tuning();
             const LinkSnapshot snap = link_.snapshot();
             const uint64_t now = steady_ns();
             const bool fresh = snap.have_tracking && now - snap.received_ns <= kStaleNs;
@@ -602,8 +584,8 @@ private:
     std::atomic<float> pose_age_ms_{0.f};
     bool meta_was_down_ = false;
     dev::HeadHistory history_;
-    std::atomic<float> render_pose_age_ms_{8.f};
-    uint32_t tuning_seen_ = 0;
+    std::atomic<float> render_pose_age_ms_{0.f};
+    float render_lead_ms_ = 20.f;
     ulnk::link::HeadEntry head_;
     uint64_t last_report_ = 0;
 };

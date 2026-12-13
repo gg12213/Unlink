@@ -29,8 +29,6 @@ int main(int argc, char** argv) {
         s.mbps_history[i] = 90.f + 12.f * std::sin(i * 0.3f);
         s.fps_history[i] = i == 40 ? 58.f : 71.f + std::sin(i * 0.7f);
     }
-    s.tuning = overlay::defaults();
-    s.tuning.revision = 1;
     std::vector<uint8_t> px(size_t(overlay::kPanelWidth) * overlay::kPanelHeight * 4);
     overlay::render_panel(s, px.data());
     int distinct = 0;
@@ -38,15 +36,6 @@ int main(int argc, char** argv) {
         if (px[i] != px[0] || px[i + 1] != px[1] || px[i + 2] != px[2]) ++distinct;
     if (distinct < 1000) {
         std::fprintf(stderr, "panel looks blank\n");
-        return 1;
-    }
-    std::vector<uint8_t> page(size_t(overlay::kSettingsWidth) * overlay::kSettingsHeight * 4);
-    overlay::render_settings(s, page.data());
-    distinct = 0;
-    for (size_t i = 4; i < page.size() && distinct < 1000; i += 4)
-        if (page[i] != page[0] || page[i + 1] != page[1] || page[i + 2] != page[2]) ++distinct;
-    if (distinct < 1000) {
-        std::fprintf(stderr, "settings page looks blank\n");
         return 1;
     }
     auto write_bmp = [](const char* path, const std::vector<uint8_t>& rgba, int width, int height) {
@@ -74,6 +63,5 @@ int main(int argc, char** argv) {
         return true;
     };
     if (argc > 1 && !write_bmp(argv[1], px, overlay::kPanelWidth, overlay::kPanelHeight)) return 1;
-    if (argc > 2 && !write_bmp(argv[2], page, overlay::kSettingsWidth, overlay::kSettingsHeight)) return 1;
     return 0;
 }

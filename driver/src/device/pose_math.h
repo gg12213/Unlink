@@ -80,6 +80,60 @@ public:
         return best ? best->head : link::HeadEntry{};
     }
 
+    // The pose SteamVR rendered with is not a published one: SteamVR extrapolates the published
+    // pose forward to the moment of display using the velocities we give it. This estimates that
+    // pose: the entry at or before `time_ns`, moved `lead_ns` ahead along the motion seen between
+    // it and an entry 10 to 60 ms older, scaled by `gain` (the same gain the published velocities
+    // use). Returns the entry unchanged when there is no usable older one.
+    link::HeadEntry predicted(int64_t time_ns, int64_t lead_ns, double gain) const {
+        link::HeadEntry a = at(time_ns);
+        if (!a.valid || lead_ns <= 0 || gain <= 0) return a;
+        const Item* older = nullptr;
+        for (size_t i = 0; i < count_; ++i) {
+            const Item& e = entries_[(next_ + kSize - 1 - i) % kSize];
+            if (!e.head.valid) continue;
+            const int64_t dt = a.pose.time_ns - e.head.pose.time_ns;
+            if (dt >= 10'000'000 && dt <= 60'000'000) {
+                older = &e;
+                break;
+            }
+        }
+        if (!older) return a;
+        const double dt = double(a.pose.time_ns - older->head.pose.time_ns) / 1e9;
+        const double k = gain * (double(lead_ns) / 1e9) / dt;  // how many sample-intervals ahead
+        link::HeadEntry out = a;
+        for (int i = 0; i < 3; ++i)
+            out.pose.position[i] = float(a.pose.position[i] + (a.pose.position[i] - older->head.pose.position[i]) * k);
+        // dq = qa * conj(qb) is the rotation between the samples (x y z w order); apply k times.
+        const double ax = a.pose.orientation[0], ay = a.pose.orientation[1], az = a.pose.orientation[2], aw = a.pose.orientation[3];
+        const double bx = -older->head.pose.orientation[0], by = -older->head.pose.orientation[1],
+                     bz = -older->head.pose.orientation[2], bw = older->head.pose.orientation[3];
+        double dx = aw * bx + ax * bw + ay * bz - az * by, dy = aw * by - ax * bz + ay * bw + az * bx,
+               dz = aw * bz + ax * by - ay * bx + az * bw, dw = aw * bw - ax * bx - ay * by - az * bz;
+        if (dw < 0) {
+            dx = -dx;
+            dy = -dy;
+            dz = -dz;
+            dw = -dw;
+        }
+        const double s_ = std::sqrt(dx * dx + dy * dy + dz * dz);
+        if (s_ > 1e-9) {
+            const double angle = 2.0 * std::atan2(s_, dw) * k;
+            const double sn = std::sin(angle / 2) / s_, cs = std::cos(angle / 2);
+            const double rx = dx * sn, ry = dy * sn, rz = dz * sn, rw = cs;
+            double ox = rw * ax + rx * aw + ry * az - rz * ay, oy = rw * ay - rx * az + ry * aw + rz * ax,
+                   oz = rw * az + rx * ay - ry * ax + rz * aw, ow = rw * aw - rx * ax - ry * ay - rz * az;
+            const double n = std::sqrt(ox * ox + oy * oy + oz * oz + ow * ow);
+            if (n > 1e-9) {
+                out.pose.orientation[0] = float(ox / n);
+                out.pose.orientation[1] = float(oy / n);
+                out.pose.orientation[2] = float(oz / n);
+                out.pose.orientation[3] = float(ow / n);
+            }
+        }
+        return out;
+    }
+
 private:
     static constexpr size_t kSize = 512;
     struct Item {
