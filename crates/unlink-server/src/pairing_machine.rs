@@ -11,13 +11,12 @@
 //! new attempt.
 //!
 //! Verified vs assumed: message order and field offsets come from note 11.
-//! **Live finding (first headset run):** withholding `Pairing` until the local user
-//! typed `y` made the headset answer `InviteError` ("rejected from your PC"). So `Pairing`
-//! is sent as soon as `CodeGenerationAck` arrives, as the prototype does. The local user's
-//! confirmation of the code now gates only the *commit*: the machine reports `Paired`
-//! (which makes the caller store trust) only after both the headset's `PairingAck` and the
-//! user's confirmation. `ProcessRecovered` is sent on `PairingAck` regardless, to keep the
-//! headset's session alive; nothing is stored unless the user confirms.
+//! **Gating (user-reported, not yet confirmed by a live run with correct bytes):** on the
+//! official Meta software the headset's confirm button appears only after the PC-side
+//! confirmation, so `Pairing` is withheld until the PC has `CodeGenerationAck` and the local
+//! user's confirmation. (Two earlier live `InviteError`s followed `Pairing` and were caused by a
+//! missing field in the message, not by this ordering; sending `Pairing` immediately made the
+//! headset show its confirm button without PC confirmation.)
 
 use unlink_proto::ProtoError;
 use unlink_proto::control::MessageType;
@@ -173,7 +172,6 @@ impl Failure {
 pub enum Stage {
     Invite,
     InviteAck,
-    CodeAck,
     Confirmation,
     PairingAck,
 }
@@ -183,7 +181,6 @@ impl Stage {
         match self {
             Stage::Invite => "waiting for the headset to start pairing",
             Stage::InviteAck => "waiting for the headset to accept the invitation",
-            Stage::CodeAck => "waiting for the headset to acknowledge the code",
             Stage::Confirmation => "waiting for code confirmation",
             Stage::PairingAck => "waiting for the headset to finish pairing",
         }
@@ -194,20 +191,13 @@ impl Stage {
 enum State {
     AwaitInvite,
     AwaitInviteAck(Session),
-    /// Waiting for `CodeGenerationAck`; the user may already have confirmed.
     AwaitConfirmations {
         s: Session,
         client_value: [u8; VALUE_LEN],
+        codegen_ack: bool,
         user_ok: bool,
     },
-    /// `Pairing` sent; waiting for `PairingAck`.
     AwaitPairingAck {
-        s: Session,
-        client_value: [u8; VALUE_LEN],
-        user_ok: bool,
-    },
-    /// Headset finished; waiting for the local user to confirm the code.
-    AwaitUser {
         s: Session,
         client_value: [u8; VALUE_LEN],
     },
@@ -284,9 +274,8 @@ impl PairingMachine {
         match self.state {
             State::AwaitInvite | State::Paired | State::Failed(_) => Stage::Invite,
             State::AwaitInviteAck(_) => Stage::InviteAck,
-            State::AwaitConfirmations { .. } => Stage::CodeAck,
+            State::AwaitConfirmations { .. } => Stage::Confirmation,
             State::AwaitPairingAck { .. } => Stage::PairingAck,
-            State::AwaitUser { .. } => Stage::Confirmation,
         }
     }
 
@@ -315,12 +304,12 @@ impl PairingMachine {
             Event::Cancel => self.fail(Failure::Cancelled),
             Event::PeerClosed => self.fail(Failure::ChannelClosed(stage)),
             Event::UserRejected => match self.state {
-                State::AwaitConfirmations { .. }
-                | State::AwaitPairingAck { .. }
-                | State::AwaitUser { .. } => self.fail(Failure::UserRejectedCode),
+                State::AwaitConfirmations { .. } | State::AwaitPairingAck { .. } => {
+                    self.fail(Failure::UserRejectedCode)
+                }
                 _ => vec![], // no code is on screen yet; ignore
             },
-            Event::UserConfirmed => self.on_user_confirmed(),
+            Event::UserConfirmed => self.on_user_confirmed(now_ms),
             Event::Message {
                 message_type,
                 capnp,
@@ -334,35 +323,31 @@ impl PairingMachine {
         }
     }
 
-    fn on_user_confirmed(&mut self) -> Vec<Action> {
-        match &mut self.state {
-            State::AwaitConfirmations { user_ok, .. } | State::AwaitPairingAck { user_ok, .. } => {
-                *user_ok = true;
-                vec![]
-            }
-            State::AwaitUser { s, client_value } => {
-                let (s, cv) = (*s, *client_value);
-                vec![self.commit(s, cv)]
-            }
-            _ => vec![],
+    fn on_user_confirmed(&mut self, now: u64) -> Vec<Action> {
+        if let State::AwaitConfirmations { user_ok, .. } = &mut self.state {
+            *user_ok = true;
+            return self.try_send_pairing(now);
         }
+        vec![]
     }
 
-    /// Both sides are done: derive the streaming secret and report the pairing.
-    fn commit(&mut self, s: Session, client_value: [u8; VALUE_LEN]) -> Action {
-        let mut x = [0u8; VALUE_LEN];
-        for (i, b) in x.iter_mut().enumerate() {
-            *b = client_value[i] ^ self.cfg.server_value.0[i];
-        }
-        let mut secret = [0u8; 64];
-        secret.copy_from_slice(&Sha512::digest(x));
-        self.state = State::Paired;
-        self.deadline = None;
-        Action::Paired(PairedOutcome {
+    fn try_send_pairing(&mut self, now: u64) -> Vec<Action> {
+        let State::AwaitConfirmations {
+            s,
+            client_value,
+            codegen_ack: true,
+            user_ok: true,
+        } = self.state
+        else {
+            return vec![];
+        };
+        self.state = State::AwaitPairingAck { s, client_value };
+        self.arm(now, self.cfg.timeouts.pairing_ack_ms);
+        vec![Action::Send(Outgoing::Pairing {
+            session_type: s.session_type,
             session_id: s.session_id,
-            client_fingerprint: self.cfg.client_fingerprint,
-            streaming_secret: Secret64(secret),
-        })
+            launch_port: self.cfg.launch_port,
+        })]
     }
 
     fn on_message(&mut self, now: u64, t: MessageType, capnp: &[u8]) -> Vec<Action> {
@@ -416,9 +401,17 @@ impl PairingMachine {
                 self.state = State::AwaitConfirmations {
                     s,
                     client_value: ack.client_value,
+                    codegen_ack: false,
                     user_ok: false,
                 };
-                self.arm(now, self.cfg.timeouts.reply_ms);
+                // One deadline covers both parallel waits; the longer user limit applies.
+                self.arm(
+                    now,
+                    self.cfg
+                        .timeouts
+                        .user_confirm_ms
+                        .max(self.cfg.timeouts.reply_ms),
+                );
                 vec![
                     Action::ShowCode(code),
                     Action::Send(Outgoing::CodeGeneration {
@@ -428,50 +421,33 @@ impl PairingMachine {
                     }),
                 ]
             }
-            (
-                State::AwaitConfirmations {
-                    s,
-                    client_value,
-                    user_ok,
-                },
-                MessageType::CodeGenerationAck,
-            ) => {
-                let (s, client_value, user_ok) = (*s, *client_value, *user_ok);
-                self.state = State::AwaitPairingAck {
-                    s,
-                    client_value,
-                    user_ok,
-                };
-                self.arm(now, self.cfg.timeouts.pairing_ack_ms);
-                vec![Action::Send(Outgoing::Pairing {
-                    session_type: s.session_type,
-                    session_id: s.session_id,
-                    launch_port: self.cfg.launch_port,
-                })]
+            (State::AwaitConfirmations { .. }, MessageType::CodeGenerationAck) => {
+                if let State::AwaitConfirmations { codegen_ack, .. } = &mut self.state {
+                    *codegen_ack = true;
+                }
+                self.try_send_pairing(now)
             }
             // PairingAck is message nibble 0.
-            (
-                State::AwaitPairingAck {
-                    s,
-                    client_value,
-                    user_ok,
-                },
-                MessageType::Other(0),
-            ) => {
-                let (s, cv, user_ok) = (*s, *client_value, *user_ok);
-                let mut actions = vec![Action::Send(Outgoing::ProcessRecovered {
-                    session_id: s.session_id,
-                })];
-                if user_ok {
-                    actions.push(self.commit(s, cv));
-                } else {
-                    self.state = State::AwaitUser {
-                        s,
-                        client_value: cv,
-                    };
-                    self.arm(now, self.cfg.timeouts.user_confirm_ms);
+            (State::AwaitPairingAck { s, client_value }, MessageType::Other(0)) => {
+                let (s, cv) = (*s, *client_value);
+                let mut x = [0u8; VALUE_LEN];
+                for (i, b) in x.iter_mut().enumerate() {
+                    *b = cv[i] ^ self.cfg.server_value.0[i];
                 }
-                actions
+                let mut secret = [0u8; 64];
+                secret.copy_from_slice(&Sha512::digest(x));
+                self.state = State::Paired;
+                self.deadline = None;
+                vec![
+                    Action::Send(Outgoing::ProcessRecovered {
+                        session_id: s.session_id,
+                    }),
+                    Action::Paired(PairedOutcome {
+                        session_id: s.session_id,
+                        client_fingerprint: self.cfg.client_fingerprint,
+                        streaming_secret: Secret64(secret),
+                    }),
+                ]
             }
             (_, got) => self.fail(Failure::UnexpectedMessage { got, stage }),
         }
@@ -481,8 +457,7 @@ impl PairingMachine {
         match &self.state {
             State::AwaitInviteAck(s)
             | State::AwaitConfirmations { s, .. }
-            | State::AwaitPairingAck { s, .. }
-            | State::AwaitUser { s, .. } => Some(s.session_id),
+            | State::AwaitPairingAck { s, .. } => Some(s.session_id),
             _ => None,
         }
     }
@@ -574,8 +549,12 @@ mod tests {
             })
         ));
 
-        // Pairing goes out as soon as the headset acks the code (live finding), before the user acts.
-        let a = m.handle(30, plain(MessageType::CodeGenerationAck));
+        assert!(
+            m.handle(30, plain(MessageType::CodeGenerationAck))
+                .is_empty(),
+            "Pairing waits for the user"
+        );
+        let a = m.handle(40, Event::UserConfirmed);
         assert_eq!(
             a,
             vec![Action::Send(Outgoing::Pairing {
@@ -585,15 +564,13 @@ mod tests {
             })]
         );
 
-        // The headset finishes first: keep its session alive, but store nothing yet.
         let a = m.handle(50, plain(MessageType::Other(0)));
+        assert_eq!(a.len(), 2);
         assert_eq!(
-            a,
-            vec![Action::Send(Outgoing::ProcessRecovered { session_id: SID })]
+            a[0],
+            Action::Send(Outgoing::ProcessRecovered { session_id: SID })
         );
-        assert!(!m.is_paired() && !m.is_finished());
-        let a = m.handle(60, Event::UserConfirmed);
-        let [Action::Paired(p)] = a.as_slice() else {
+        let Action::Paired(p) = &a[1] else {
             panic!("expected Paired")
         };
         assert_eq!(p.session_id, SID);
@@ -614,16 +591,6 @@ mod tests {
             a.as_slice(),
             [Action::Send(Outgoing::Pairing { .. })]
         ));
-        // PairingAck after an early confirmation completes at once.
-        let a = m.handle(32, plain(MessageType::Other(0)));
-        assert!(matches!(
-            a.as_slice(),
-            [
-                Action::Send(Outgoing::ProcessRecovered { .. }),
-                Action::Paired(_)
-            ]
-        ));
-        assert!(m.is_paired());
     }
 
     #[test]
@@ -638,17 +605,6 @@ mod tests {
         let mut m = PairingMachine::new(cfg(), 0);
         m.handle(1, Event::UserRejected);
         assert!(!m.is_finished());
-    }
-
-    #[test]
-    fn rejecting_the_code_after_the_headset_finished_stores_nothing() {
-        let mut m = at_confirmation();
-        m.handle(30, plain(MessageType::CodeGenerationAck));
-        let a = m.handle(31, plain(MessageType::Other(0)));
-        assert!(!a.iter().any(|x| matches!(x, Action::Paired(_))));
-        assert!(m.handle(32, Event::UserRejected).is_empty());
-        assert_eq!(m.failure(), Some(&Failure::UserRejectedCode));
-        assert!(!m.is_paired());
     }
 
     #[test]
@@ -667,20 +623,13 @@ mod tests {
         assert_eq!(m.failure(), Some(&Failure::Timeout(Stage::InviteAck)));
 
         let mut m = at_confirmation();
-        m.handle(20 + t.reply_ms, Event::Tick);
-        assert_eq!(m.failure(), Some(&Failure::Timeout(Stage::CodeAck)));
-
-        // Headset finished but the user never confirmed.
-        let mut m = at_confirmation();
-        m.handle(30, plain(MessageType::CodeGenerationAck));
-        m.handle(31, plain(MessageType::Other(0)));
-        m.handle(31 + t.user_confirm_ms, Event::Tick);
+        m.handle(20 + t.user_confirm_ms, Event::Tick);
         assert_eq!(m.failure(), Some(&Failure::Timeout(Stage::Confirmation)));
 
         let mut m = at_confirmation();
         m.handle(30, plain(MessageType::CodeGenerationAck));
         m.handle(31, Event::UserConfirmed);
-        m.handle(30 + t.pairing_ack_ms, Event::Tick);
+        m.handle(31 + t.pairing_ack_ms, Event::Tick);
         let f = m.failure().unwrap().clone();
         assert_eq!(f, Failure::Timeout(Stage::PairingAck));
         assert!(!f.is_certificate_fault());
@@ -752,13 +701,13 @@ mod tests {
                 stage: Stage::Invite
             })
         );
-        // PairingAck before the PC sent Pairing (it waits for CodeGenerationAck first).
+        // PairingAck before the PC sent Pairing.
         let mut m = at_confirmation();
         m.handle(30, plain(MessageType::Other(0)));
         assert!(matches!(
             m.failure(),
             Some(Failure::UnexpectedMessage {
-                stage: Stage::CodeAck,
+                stage: Stage::Confirmation,
                 ..
             })
         ));
@@ -789,7 +738,10 @@ mod tests {
     fn peer_loss_and_headset_error_are_reported_per_stage() {
         let mut m = at_confirmation();
         m.handle(30, Event::PeerClosed);
-        assert_eq!(m.failure(), Some(&Failure::ChannelClosed(Stage::CodeAck)));
+        assert_eq!(
+            m.failure(),
+            Some(&Failure::ChannelClosed(Stage::Confirmation))
+        );
         let mut m = at_confirmation();
         m.handle(30, plain(MessageType::InviteError));
         assert_eq!(m.failure(), Some(&Failure::HeadsetRejected));
