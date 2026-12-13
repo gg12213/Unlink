@@ -46,6 +46,11 @@ public:
         uint32_t width = 0, height = 0, format = 0;
     };
     Stats stats() const;
+    // Call before Prepare().
+    void set_encoder_options(bool intra_only, uint32_t min_qp) {
+        intra_only_ = intra_only;
+        min_qp_ = min_qp;
+    }
 
 private:
     template <class T>
@@ -80,6 +85,8 @@ private:
     bool encoder_tried_ = false;
     uint32_t encoder_w_ = 0, encoder_h_ = 0;
     bool config_sent_ = false;
+    bool intra_only_ = true;
+    uint32_t min_qp_ = 36;
     bool need_keyframe_ = true;
     uint64_t last_probe_ns_ = 0;
     void probe_picture(const Slot& slot);

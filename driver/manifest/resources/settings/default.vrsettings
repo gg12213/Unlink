@@ -3,6 +3,9 @@
     "controller_pitch_left_degrees": 45.0,
     "controller_pitch_right_degrees": 45.0,
     "fps": 72,
-    "bitrate_mbps": 100
+    "bitrate_mbps": 100,
+    "floor_offset_m": 1.6,
+    "intra_only": 1,
+    "min_qp": 36
   }
 }

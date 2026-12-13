@@ -55,5 +55,29 @@ int main() {
     CHECK(kLeftMask.menu == 0x00100000 && kRightMask.menu == 0);
 
     if (failures == 0) std::puts("pose_math_test: ok");
+    // Motion: 1 m/s along x over 10 ms steps, and a quarter turn per second about y.
+    {
+        Motion m;
+        vr::DriverPose_t a{};
+        a.qRotation.w = 1;
+        double speed = 0, spin = 0;
+        for (int i = 0; i < 40; ++i) {
+            const double t = i * 0.01;
+            a.vecPosition[0] = t;
+            const double half = 0.5 * (1.5707963267948966 * t);
+            a.qRotation = {std::cos(half), 0, std::sin(half), 0};
+            m.apply(a, int64_t(i) * 10'000'000);
+            speed = a.vecVelocity[0];
+            spin = a.vecAngularVelocity[1];
+        }
+        CHECK(std::fabs(speed - 1.0) < 0.01);
+        CHECK(std::fabs(spin - 1.5707963267948966) < 0.01);
+        // A gap longer than 100 ms keeps the old estimate instead of dividing by a huge dt.
+        a.vecPosition[0] = 50;
+        m.apply(a, int64_t(40) * 10'000'000 + 500'000'000);
+        CHECK(std::fabs(a.vecVelocity[0] - speed) < 1e-9);
+    }
+    CHECK(kLeftMask.system != 0 && kRightMask.system == 0x01000000);
+
     return failures == 0 ? 0 : 1;
 }

@@ -173,6 +173,8 @@ bool VirtualDisplay::ensure_encoder(const D3D11_TEXTURE2D_DESC& desc) {
     params.height = desc.Height;
     params.fps = fps_;
     params.bitrate_kbps = bitrate_kbps_;
+    params.intra_only = intra_only_;
+    params.min_qp = min_qp_;
     std::string reason;
     encoder_ = make_encoder(device_.Get(), params, reason);
     char line[160];

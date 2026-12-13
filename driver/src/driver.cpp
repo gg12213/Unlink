@@ -61,10 +61,15 @@ public:
         *h = 1088;
     }
     void GetProjectionRaw(vr::EVREye, float* l, float* r, float* t, float* b) override {
-        *l = -1.428148f;
-        *r = 1.428148f;
-        *t = -1.110613f;
-        *b = 1.110613f;
+        // Quest 3 is about 110 by 96 degrees per eye (tangents 1.428 and 1.111). SteamVR renders a
+        // little more than that (kOverscan) so the headset has picture to reproject into when the
+        // head moves between render and display; otherwise the edges show. The server names the
+        // same field of view to the headset (FrameInfo::STEAMVR_FOV): keep them equal.
+        constexpr float kOverscan = 1.15f;
+        *l = -1.428148f * kOverscan;
+        *r = 1.428148f * kOverscan;
+        *t = -1.110613f * kOverscan;
+        *b = 1.110613f * kOverscan;
     }
     vr::DistortionCoordinates_t ComputeDistortion(vr::EVREye, float u, float v) override {
         vr::DistortionCoordinates_t out{};
@@ -153,12 +158,16 @@ public:
         auto c = p->TrackedDeviceToPropertyContainer(index);
         const bool left = hand_ == 0;
         p->SetStringProperty(c, vr::Prop_TrackingSystemName_String, "unlink");
-        p->SetStringProperty(c, vr::Prop_ModelNumber_String, "Unlink Controller");
-        p->SetStringProperty(c, vr::Prop_ManufacturerName_String, "Unlink");
-        p->SetStringProperty(c, vr::Prop_ControllerType_String, "unlink_controller");
+        // Present as a Touch controller so games find their default bindings (an unknown
+        // controller type has none, which left Beat Saber without controllers). The input profile
+        // comes from SteamVR's own Oculus driver.
+        p->SetStringProperty(c, vr::Prop_ModelNumber_String,
+                             left ? "Oculus Quest2 (Left Controller)" : "Oculus Quest2 (Right Controller)");
+        p->SetStringProperty(c, vr::Prop_ManufacturerName_String, "Oculus");
+        p->SetStringProperty(c, vr::Prop_ControllerType_String, "oculus_touch");
         p->SetStringProperty(c, vr::Prop_RenderModelName_String,
                              left ? "oculus_quest_plus_controller_left" : "oculus_quest_plus_controller_right");
-        p->SetStringProperty(c, vr::Prop_InputProfilePath_String, "{unlink}/input/unlink_controller_profile.json");
+        p->SetStringProperty(c, vr::Prop_InputProfilePath_String, "{oculus}/input/touch_profile.json");
         p->SetStringProperty(c, vr::Prop_NamedIconPathDeviceReady_String,
                              left ? "{oculus}/icons/rifts_left_controller_ready.png"
                                   : "{oculus}/icons/rifts_right_controller_ready.png");
@@ -176,8 +185,10 @@ public:
         in->CreateBooleanComponent(c, left ? "/input/x/click" : "/input/a/click", &first_);
         in->CreateBooleanComponent(c, left ? "/input/y/click" : "/input/b/click", &second_);
         in->CreateBooleanComponent(c, "/input/joystick/click", &stick_click_);
-        // Application menu only: the Meta/system button is deliberately not exposed to SteamVR.
         if (left) in->CreateBooleanComponent(c, "/input/application_menu/click", &menu_);
+        // The Meta button (and the left menu button) open the SteamVR dashboard.
+        in->CreateBooleanComponent(c, "/input/system/click", &system_);
+        in->CreateBooleanComponent(c, "/input/grip/click", &grip_click_);
         in->CreateScalarComponent(c, "/input/joystick/x", &stick_x_, vr::VRScalarType_Absolute,
                                   vr::VRScalarUnits_NormalizedTwoSided);
         in->CreateScalarComponent(c, "/input/joystick/y", &stick_y_, vr::VRScalarType_Absolute,
@@ -194,7 +205,7 @@ public:
     void Deactivate() override {
         index_ = vr::k_unTrackedDeviceIndexInvalid;
         haptic_ = first_ = second_ = stick_click_ = menu_ = stick_x_ = stick_y_ = grip_ = trigger_value_ =
-            trigger_click_ = trigger_touch_ = vr::k_ulInvalidInputComponentHandle;
+            trigger_click_ = trigger_touch_ = system_ = grip_click_ = vr::k_ulInvalidInputComponentHandle;
     }
     void* GetComponent(const char*) override { return nullptr; }
 
@@ -221,6 +232,8 @@ public:
         set_bool(second_, v_second_, (e.pressed & mask_.second) != 0);
         set_bool(stick_click_, v_stick_click_, (e.pressed & mask_.stick) != 0);
         if (mask_.menu) set_bool(menu_, v_menu_, (e.pressed & mask_.menu) != 0);
+        if (mask_.system) set_bool(system_, v_system_, (e.pressed & mask_.system) != 0);
+        set_bool(grip_click_, v_grip_click_, e.grip >= (v_grip_click_ ? 0.7f : 0.85f));
         set_scalar(stick_x_, v_stick_x_, e.stick_x);
         set_scalar(stick_y_, v_stick_y_, e.stick_y);
         set_scalar(grip_, v_grip_, e.grip);
@@ -238,9 +251,9 @@ private:
                                  second_ = haptic_, stick_click_ = haptic_, menu_ = haptic_,
                                  stick_x_ = haptic_, stick_y_ = haptic_, grip_ = haptic_,
                                  trigger_value_ = haptic_, trigger_click_ = haptic_,
-                                 trigger_touch_ = haptic_;
+                                 trigger_touch_ = haptic_, system_ = haptic_, grip_click_ = haptic_;
     bool v_first_ = false, v_second_ = false, v_stick_click_ = false, v_menu_ = false,
-         v_trigger_click_ = false, v_trigger_touch_ = false;
+         v_trigger_click_ = false, v_trigger_touch_ = false, v_system_ = false, v_grip_click_ = false;
     float v_stick_x_ = 0, v_stick_y_ = 0, v_grip_ = 0, v_trigger_ = 0;
 };
 
@@ -298,9 +311,20 @@ public:
         uint32_t mbps = uint32_t(vr::VRSettings()->GetInt32("driver_unlink", "bitrate_mbps"));
         if (mbps < 5 || mbps > 500) mbps = 100;
 
+        floor_offset_ = vr::VRSettings()->GetFloat("driver_unlink", "floor_offset_m");
+        if (!std::isfinite(floor_offset_) || floor_offset_ < -3.f || floor_offset_ > 3.f) floor_offset_ = 0.f;
         link_.start();
         display_ = std::make_unique<ulnk::video::VirtualDisplay>(
             link_, [this] { return head_for_frame(); }, fps, mbps * 1000, [](const char* m) { log(m); });
+        {
+            // 1 keeps every picture a keyframe (verified); 0 allows predicted pictures, far more
+            // efficient but unverified against the headset. min_qp is the quality floor that keeps
+            // single pictures inside the frame limit.
+            const int intra = vr::VRSettings()->GetInt32("driver_unlink", "intra_only");
+            int qp = vr::VRSettings()->GetInt32("driver_unlink", "min_qp");
+            if (qp < 10 || qp > 51) qp = 36;
+            display_->set_encoder_options(intra != 0, uint32_t(qp));
+        }
         uint64_t luid = 0;
         if (!display_->Prepare(luid)) {
             log("Unlink display preparation failed.");
@@ -364,6 +388,20 @@ private:
         return head_;
     }
 
+    // Raises the tracking origin from eye level to the floor and adds velocities for prediction.
+    vr::DriverPose_t shape(vr::DriverPose_t pose, dev::Motion& motion, int64_t time_ns, bool valid) {
+        if (!valid) {
+            motion.reset();
+            return pose;
+        }
+        pose.vecPosition[1] += floor_offset_;
+        motion.apply(pose, time_ns);
+        return pose;
+    }
+
+    float floor_offset_ = 0.f;
+    dev::Motion head_motion_, left_motion_, right_motion_;
+
     void pose_loop() {
         uint32_t last_sequence = 0;
         bool have = false, lost = true;
@@ -377,18 +415,21 @@ private:
                 lost = false;
                 const auto& t = snap.tracking;
                 const int64_t held = int64_t(now - snap.received_ns);
-                headset_.Publish(dev::to_driver_pose(t.head.pose, t.head.valid, t.age_ns, held, 0.0));
+                headset_.Publish(shape(dev::to_driver_pose(t.head.pose, t.head.valid, t.age_ns, held, 0.0), head_motion_, t.head.pose.time_ns, t.head.valid));
                 {
                     std::lock_guard<std::mutex> lock(head_mutex_);
                     head_ = t.head;
                 }
-                left_.Publish(dev::to_driver_pose(t.left.pose, t.left.pose_valid, t.age_ns, held, left_.pitch()));
-                right_.Publish(dev::to_driver_pose(t.right.pose, t.right.pose_valid, t.age_ns, held, right_.pitch()));
+                left_.Publish(shape(dev::to_driver_pose(t.left.pose, t.left.pose_valid, t.age_ns, held, left_.pitch()), left_motion_, t.left.pose.time_ns, t.left.pose_valid));
+                right_.Publish(shape(dev::to_driver_pose(t.right.pose, t.right.pose_valid, t.age_ns, held, right_.pitch()), right_motion_, t.right.pose.time_ns, t.right.pose_valid));
                 if (t.left.input_valid) left_.update_input(t.left); else left_.release_input();
                 if (t.right.input_valid) right_.update_input(t.right); else right_.release_input();
             } else if (!fresh && !lost) {
                 lost = true;
                 have = false;
+                head_motion_.reset();
+                left_motion_.reset();
+                right_motion_.reset();
                 headset_.Publish(dev::invalid_pose());
                 left_.Publish(dev::invalid_pose());
                 right_.Publish(dev::invalid_pose());

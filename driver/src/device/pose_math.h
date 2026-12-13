@@ -48,10 +48,64 @@ inline vr::DriverPose_t invalid_pose() {
 // Button mapping (docs/driver-link.md). Bits not listed are ignored: the Meta button is
 // deliberately not exposed to SteamVR.
 struct HandMask {
-    uint32_t first, second, stick, menu;
+    uint32_t first, second, stick, menu, system;
 };
-constexpr HandMask kLeftMask{0x100, 0x200, 0x400, 0x0010'0000};  // X, Y, stick, menu (candidate)
-constexpr HandMask kRightMask{0x1, 0x2, 0x4, 0};                 // A, B, stick
+// Left: X, Y, stick, menu (candidate bit), and system (the menu bit or the bit seen toggling on the
+// Meta button). Right: A, B, stick, and system (0x01000000, seen toggling on hardware).
+constexpr HandMask kLeftMask{0x100, 0x200, 0x400, 0x0010'0000, 0x0010'0000 | 0x0100'0000};
+constexpr HandMask kRightMask{0x1, 0x2, 0x4, 0, 0x0100'0000};
+
+// Velocity estimates from consecutive samples, so SteamVR can predict forward to the moment a
+// frame is shown instead of drawing the last sample (which feels smoothed and late). Light
+// exponential smoothing keeps tracking jitter from turning into velocity noise.
+class Motion {
+public:
+    void reset() { have_ = false; }
+    // `time_ns` is the sample's own timestamp (headset clock).
+    void apply(vr::DriverPose_t& out, int64_t time_ns) {
+        const double q[4] = {out.qRotation.w, out.qRotation.x, out.qRotation.y, out.qRotation.z};
+        if (have_) {
+            const double dt = double(time_ns - last_time_) / 1e9;
+            if (dt >= 0.002 && dt <= 0.1) {
+                for (int i = 0; i < 3; ++i) {
+                    const double v = (out.vecPosition[i] - last_pos_[i]) / dt;
+                    vel_[i] = kAlpha * v + (1 - kAlpha) * vel_[i];
+                }
+                // Rotation taking the old orientation to the new one, in the driver frame.
+                const double c[4] = {last_q_[0], -last_q_[1], -last_q_[2], -last_q_[3]};
+                const double d[4] = {q[0] * c[0] - q[1] * c[1] - q[2] * c[2] - q[3] * c[3],
+                                     q[0] * c[1] + q[1] * c[0] + q[2] * c[3] - q[3] * c[2],
+                                     q[0] * c[2] - q[1] * c[3] + q[2] * c[0] + q[3] * c[1],
+                                     q[0] * c[3] + q[1] * c[2] - q[2] * c[1] + q[3] * c[0]};
+                const double s = std::sqrt(d[1] * d[1] + d[2] * d[2] + d[3] * d[3]);
+                if (s > 1e-9) {
+                    double angle = 2.0 * std::atan2(s, d[0]);
+                    if (angle > 3.14159265358979) angle -= 6.28318530717959;  // shortest way round
+                    for (int i = 0; i < 3; ++i)
+                        ang_[i] = kAlpha * (d[i + 1] / s * angle / dt) + (1 - kAlpha) * ang_[i];
+                } else {
+                    for (double& a : ang_) a *= (1 - kAlpha);
+                }
+            }
+        } else {
+            for (int i = 0; i < 3; ++i) vel_[i] = ang_[i] = 0;
+        }
+        have_ = true;
+        last_time_ = time_ns;
+        for (int i = 0; i < 3; ++i) last_pos_[i] = out.vecPosition[i];
+        for (int i = 0; i < 4; ++i) last_q_[i] = q[i];
+        for (int i = 0; i < 3; ++i) {
+            out.vecVelocity[i] = vel_[i];
+            out.vecAngularVelocity[i] = ang_[i];
+        }
+    }
+
+private:
+    static constexpr double kAlpha = 0.6;
+    bool have_ = false;
+    int64_t last_time_ = 0;
+    double last_pos_[3]{}, last_q_[4]{1, 0, 0, 0}, vel_[3]{}, ang_[3]{};
+};
 
 // Trigger click derived from the analogue value, with hysteresis so it does not chatter.
 inline bool trigger_click(bool was_down, float value) { return was_down ? value > 0.8f : value >= 0.9f; }

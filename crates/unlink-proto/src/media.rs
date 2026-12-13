@@ -126,8 +126,10 @@ impl FrameInfo {
     /// `GetProjectionRaw`): the tangents the prototype sent for SteamVR, a Quest 3 approximation
     /// (about 110 by 96 degrees per eye). The headset shows a picture over the field of view named
     /// here, so a smaller value leaves visible edges.
+    /// These are the Quest 3 tangents (1.428148, 1.110613) times 1.15 of overscan, as the driver
+    /// reports through `GetProjectionRaw`, so reprojection has picture beyond the display edges.
     pub const STEAMVR_FOV: [f32; 8] = [
-        1.428_148, 1.428_148, 1.110_613, 1.110_613, 1.428_148, 1.428_148, 1.110_613, 1.110_613,
+        1.642_370, 1.642_370, 1.277_205, 1.277_205, 1.642_370, 1.642_370, 1.277_205, 1.277_205,
     ];
 }
 
