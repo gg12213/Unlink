@@ -215,6 +215,11 @@ fn serve_all(mode: Mode, opts: &SessionArgs, out: &mut impl Write) -> Result<u8,
         format!("cannot open the mDNS socket on {address}: {e}\nhint: the address must belong to one of this PC's network adapters, and the firewall must allow UDP 5353.")
     })?;
     let responder = Responder::new(Advertisement::new(address, bound, None));
+    tracing::info!(
+        pairing_port = bound,
+        launch_port = launch_bound,
+        "advertising over mDNS; waiting for the headset to connect"
+    );
     let advertiser = {
         let stop = Arc::clone(&stop);
         std::thread::spawn(move || serve(&mut mdns, &responder, &stop))

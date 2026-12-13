@@ -91,13 +91,16 @@ pub fn serve(
     let result = (|| {
         if let Some(a) = responder.announce() {
             net.send(&a)?;
+            tracing::debug!("mDNS announcement sent");
         }
         let mut buf = [0u8; 9000];
         while !stop.load(Ordering::Relaxed) {
             if let Some(n) = net.recv(&mut buf)? {
+                tracing::debug!(len = n, "mDNS packet received");
                 if let Some(reply) = responder.handle(&buf[..n]) {
                     net.send(&reply)?;
                     stats.queries_answered += 1;
+                    tracing::debug!("mDNS query answered");
                 }
             }
         }
