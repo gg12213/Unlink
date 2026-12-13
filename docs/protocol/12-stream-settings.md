@@ -181,9 +181,9 @@ For the 120 Hz capture (3,143 pictures in about 26 s, so 120 pictures per second
   and a one-second peak near 130 Mb/s over the 26 s. It never approaches 200 Mb/s. The
   cap-then-dynamic change in the capture notes is not visible as a step in rate; a topic
   `0x1b` message appears about 15 s after the first picture (one four-word record whose
-  value word is `0x00010002`) and `0x1c` at the first picture (value 1). Both are in the
+  value word is `0x00010002`) and `0x1c` at the first picture (value 1). `0x1c` is PC to headset; `0x1b` goes both ways. It occurs only in the 120 Hz capture. Their meaning is
   PC-to-headset direction; `0x1b` occurs only in the 120 Hz capture. Their meaning is
-  **[?]** and the `0x1b` timing is the only candidate marker for a rate-mode change.
+  **[?]** here; the second pass below shows `0x1b` is not a rate-mode marker.
 - **Consequence for the frame limit.** At 120 pictures per second the 262,140-byte frame
   limit allows 251 Mb/s in total, but a 200 Mb/s average is 208 KB per picture, leaving less
   than 25 % headroom for peaks. The official stream stayed near half of that. A 200 Mb/s
@@ -279,3 +279,138 @@ Everything below is a proposal; none is implemented or tested on a headset.
 - Whether the headset needs anything besides the `OK` refresh rate to run at 120 Hz.
 - Whether the encode size reaches the headset only through the mesh head and the encrypted
   parameter sets.
+
+## Second pass: Ack values, topic 0x1b, the mid-capture change, and what can be built
+
+Same method as above, plus two decodings that turned out to matter: the headset's plaintext
+log topic (`0x21`) and the five-second statistics topic (`0x02`). Still capture analysis only,
+no running process touched, nothing downloaded; no addresses, serials or ids are recorded.
+
+### Topic 0x1b is a guardian-visibility request, not a bit-rate message
+
+- Layout: two frames on the topic. The first is `[seq 0][0][2]`, the second is
+  `[seq 1][0][1][value][extra]` (the same two-frame announce-and-offer shape as `0x1a`,
+  `0x1c` and RUNTIMEIPC).
+- Direction: both ways, four milliseconds apart. The PC sends it first (value
+  `0x00010002`, extra 0); the headset answers on the same topic (value `0x00020002`,
+  extra 1). It occurs once, 15 s after the first picture, only in the 120 Hz capture; the
+  other four captures have no `0x1b` in either direction.
+- Meaning: **[V]** from the headset's own log (topic `0x21`, plaintext): 10 ms after the PC's
+  frame it logs "PC requests the guardian visibility setting on Quest". So a user action
+  on the PC side (not a rate change) caused it. The headset's replies and the unknown bits
+  of the value words are **[?]**; the roadmap question "does the headset send guardian
+  data" is only answered for a visibility flag, not for a boundary or floor.
+
+### Nothing in plaintext changes at the "200 Mb/s then dynamic" swap
+
+Looked at, at and around 25.2 s (the only event) and over the whole capture:
+
+- Every PC-to-headset non-video frame after the first picture: audio, the built-in Echo
+  traffic (two per second, constant), one RUNTIMEIPC message (about 30 s) and the `0x1b`
+  frames. No other topic appears, and the bit-rate settings are not among the RUNTIMEIPC
+  calls (it is the same periodic message as at startup).
+- The headset's state-sync stream (RUNTIMEIPC kind 19, about 100 per second) is zstandard
+  delta-compressed: the first message (kind 20) is a 5,729-byte record, each later one is a
+  patch against the previous record (decodes with the previous record as a raw
+  dictionary). Only seven 8-byte words change, and always the same seven, from start to
+  end, with no change in pattern at 25.2 s; they look like a per-frame pose or timing sample.
+  The stream stops after 27.1 s without any visible cause. It carries no rate field.
+- Picture sizes: mean total rate about 90 Mb/s over 15 to 25 s and about 109 Mb/s over 26 to
+  35 s, a continuation of the slow ramp rather than a step (no sample changes by more than
+  the normal one-second variation).
+- Conclusion: if the official client changed its rate mode at that time, it did so inside
+  the PC and its encoder (consistent with the settings found in the plugin strings). The only
+  signal the wire could carry is in the encrypted slice metadata or parameter sets, which
+  need the key. **[I]**
+
+### Headset telemetry the PC could use (decoded)
+
+1. **Topic `0x02`, headset to PC, every 5 s**, 36-byte frames `[seq u32][timestamp u64]
+   [type u32][0][3 words]...`:
+   - type `0x17`: three words `[a, b, rssi]` with a and b link rates in Mb/s (2401, 2161,
+     1729: all are 802.11ax rates) and rssi as a signed dBm (-29 to -56 across captures). Which
+     of a and b is transmit and which receive is not established. **[I]**
+   - type `0x12` (once, near the first picture): two `f64` seconds. They equal, to the
+     microsecond, the two numbers in the headset's log line "Startup time first displayed
+     frame is X seconds, streaming loop to first ... Y" (3.57/2.82 s, 9.31/8.31 s and
+     10.94/10.18 s in the three captures), so they are startup times. **[V]**
+   - PC to headset on `0x02`: four 36-byte frames at startup, types 12, 15, 17, 19 with one
+     value word each (2, 1, 0, 2), the same in every capture. Unlink does not send them; the
+     headset ran fine without. Meaning unknown.
+2. **Topic `0x21` (logging), headset to PC, plaintext**: the headset's log as binary records
+   with embedded text. Lines that matter for tuning, every 5 s:
+   `Glitches: N, Deadline: x ms, Transmission: x ms, Pipeline Prediction Delta MA: x ms`
+   (in the 120 Hz capture: Transmission 1.6 to 3.6 ms, Deadline about 7.6 to 8.0 ms, Glitches
+   0 to 3 per window) and `AudioPlayer: NetworkMetrics: [min,max]avg`. Startup lines state
+   what the headset did with our setup: "vrapi_SetDisplayRefreshRate(120)" (**[V]** that the
+   `OK` refresh rate is what switches the display), "Creating VideoReceiver: 1 temporal
+   layers, 1 strips ...", "Recreating swapchain due to resolution mismatch: (2064, 2208) ->
+   (2048, 2208)" and "mesh mismatch: 0 -> <mesh_id>".
+
+### What the swapchain line says about the size pairs
+
+The headset's swapchain goes to 2048x2208 per eye (4096x2208 for two eyes) in all three
+captures, whatever the encode size. That is exactly size pair A of the mesh header, so
+**pair A is the headset's swapchain size** (**[I]**, strong: equal in all three, and the log
+names it) **and pair B, which follows the encode size, is the coded video size** the receiver
+sets up its decoder for. This favours the "A fixed, B = coded size" mesh variant proposed
+earlier over repeating one pair; the headset also resamples the picture into the swapchain,
+so a coded size above the swapchain is plausible and sizes below it are too.
+
+### The Ack values, three captures
+
+| Capture | refresh | double 1 | double 2 | u64 | peak 1 s video rate | mean |
+| --- | --- | --- | --- | --- | --- | --- |
+| default 1 | 72 | 0.65 | 0.60 | 123,875,920 | 74.2 Mb/s | 53 |
+| default 2 | 72 | 0.65 | 0.60 | 123,875,920 | 66.0 Mb/s | 47 |
+| 120 Hz | 120 | 0.75 | 0.70 | 188,753,520 | 135.0 Mb/s | 87 |
+
+Facts: identical in both default sessions (taken at different times, so not measured network
+state), different at 120 Hz; the two doubles differ by exactly 0.05 in both; the u64 is not
+`refresh x constant` (it is 1,572,946 per Hz at 120 and 1,720,498.9 at 72) and is not a
+float or double bit pattern. Candidate readings:
+
+- **A bit-rate budget in bit/s with high/low utilisation fractions.** 0.6 x 123.9 = 74.3 and
+  0.7 x 188.8 = 132.1 Mb/s sit on the observed one-second peaks (74.2 and 135.0). But the
+  other two 72 Hz captures that lack a handshake (SteamVR launch, idle moving) peak at 95.9
+  and 94.3 Mb/s, above 0.65 x 123.9 = 80.5, and their Ack was not captured. So either their
+  budget differs or this is a coincidence. **Weak, not established.**
+- **A per-picture size budget** (u64 / 8 / refresh: 215,062 and 196,618 bytes): all observed
+  picture maxima (164 to 181 KB) are below it. Same problem: it fits but cannot be told apart
+  from the first.
+- Not a latency, buffer length or measured display rate (none of them would be identical in two
+  sessions, and no field matches the 5-second statistics).
+
+Decision: treat the numbers as a headset-advertised bit-rate budget for logging and for a
+*warning* when the user asks for more, not as a hard limit, until a second headset or a
+setting change moves the u64.
+
+### What could be built without hardware
+
+1. **`unlink-proto`: read the Ack** (`launch::read_ack`: refresh, the two doubles, the u64) and
+   log it once; compare the refresh with the one sent in `OK`. Pure parsing with a golden
+   test built from a hand-assembled message (no captured bytes).
+2. **`unlink-proto`: statistics and log decoders**: `linkstats` for topic `0x02` (type `0x17`
+   and `0x12` as above, unknown types skipped) and a log extractor for topic `0x21` that pulls
+   printable runs and parses the `Glitches / Deadline / Transmission / Prediction Delta`
+   line and the `Startup time` line. Tests with synthetic frames. Output through the existing
+   `--show-tracking` style flag and the driver-link state message, so the driver's
+   performance panel can show headset-side transmission time and glitches (real numbers
+   no hardware test of Unlink is needed to decode, only to confirm the format on our own
+   stream).
+3. **A bit-rate controller on those numbers** is the closest thing to the official
+   "dynamic" mode: lower the target when Glitches rises or Transmission exceeds about half
+   a frame period, raise it slowly otherwise, within the user's limit and below the
+   single-frame ceiling. It needs the driver to reconfigure its encoder at run time (the
+   Media Foundation encoder wrapper would have to support it) and is not testable without a
+   headset, so it should come after 1 and 2.
+4. **No bit-rate hint message exists to implement**: nothing is sent from the PC to the
+   headset when the rate changes (the headset is not told). `0x1b` is a guardian-visibility
+   request; implementing it would only matter for the guardian state.
+
+## Not established (second pass)
+
+- Which of the two Wi-Fi rates is transmit and which receive; the meaning of the Ack doubles
+  and u64 beyond the two readings above; what the headset answers on `0x1b` beyond one value
+  and one extra word; why the state-sync stream stops at 27.1 s; the PC-to-headset `0x02`
+  frames.
