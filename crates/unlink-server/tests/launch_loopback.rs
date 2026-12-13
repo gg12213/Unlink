@@ -221,3 +221,101 @@ fn a_silent_headset_times_out_per_stage() {
         LaunchOutcome::Ended(Failure::Timeout(Stage::AwaitInviteAck))
     ));
 }
+
+impl Quest {
+    /// Next frame of any class or channel the PC writes.
+    fn next_frame(&mut self) -> Frame {
+        loop {
+            if let Some(f) = self.decoder.next_frame() {
+                return f;
+            }
+            let mut buf = [0u8; 8192];
+            let n = self.server_side.read(&mut buf).expect("server frame");
+            assert!(n > 0, "server closed");
+            self.decoder.push(&buf[..n]);
+        }
+    }
+}
+
+#[test]
+fn the_still_image_arrives_decryptable_after_the_headset_completes_startup() {
+    use unlink_proto::media::{media_key, split_annex_b};
+    use unlink_proto::ripc::{self, Capabilities};
+    use unlink_proto::slice::{CHANNEL as SLICE, EncryptedSlice};
+
+    let nal = |k: u8, n: usize| [&[0u8, 0, 0, 1][..], &[k << 1, 1], &vec![0x42; n]].concat();
+    let image = split_annex_b(&[nal(32, 2), nal(33, 3), nal(34, 2), nal(19, 9)].concat()).unwrap();
+    let secret = [9u8; 64];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let tx2 = tx.clone();
+    let server = std::thread::spawn(move || {
+        run_launch(
+            listener,
+            tx2,
+            &rx,
+            5_000,
+            Timeouts::default(),
+            Some((media_key(&secret), image)),
+            &mut |_| {},
+            &mut |_| {},
+        )
+        .unwrap()
+    });
+    let mut q = Quest::connect(addr);
+    q.send(MessageType::Invite, invite());
+    assert_eq!(q.expect().message_type, MessageType::InviteOk);
+    q.send(MessageType::InviteAck, Builder::new(2, 2).finish());
+    assert_eq!(q.expect().message_type, MessageType::CodeGeneration);
+    q.send(MessageType::CodeGenerationAck, Builder::new(2, 0).finish());
+    assert_eq!(q.expect().message_type, MessageType::Pairing);
+    q.send(MessageType::Other(0), Builder::new(2, 0).finish());
+    let probe = q.expect();
+    assert_eq!(probe.message_type, MessageType::Echo);
+    let origin = EchoBody::parse(&probe.body).unwrap().request_timestamp;
+
+    // Answer the clock probe (headset clock one second ahead), then finish startup.
+    let theirs = origin + 1_000_000_000;
+    let reply = Builtin {
+        seq: q.seq,
+        message_type: MessageType::Echo,
+        flags: 0x10,
+        id: probe.id,
+        body: EchoBody {
+            request_timestamp: origin,
+            received_at: theirs,
+            sent_at: theirs,
+            clock_offset: 0,
+        }
+        .encode(),
+    };
+    q.seq += 1;
+    q.client_side.write_all(&reply.encode().unwrap()).unwrap();
+    q.send(MessageType::Echo, vec![]);
+    let caps = Capabilities {
+        ids: vec![1, 2],
+        system_id: 5,
+        process_id: 6,
+        transport_name: b"link".to_vec(),
+    };
+    for f in ripc::message_frames(0, ripc::KIND_HEADSET_OFFER, &caps.encode().unwrap()).unwrap() {
+        q.client_side.write_all(&f.encode()).unwrap();
+    }
+
+    // The image follows about two seconds later: four slice frames, in order.
+    let key = media_key(&secret);
+    let mut slices = Vec::new();
+    while slices.len() < 4 {
+        let f = q.next_frame();
+        if f.header.channel == SLICE {
+            slices.push(EncryptedSlice::from_frame(&f).unwrap());
+        }
+    }
+    for (i, s) in slices.iter().enumerate() {
+        assert_eq!(s.topic_sequence, i as u32);
+        s.open(&key).expect("authenticates with the media key");
+    }
+    q.send(MessageType::Bye, Builder::new(2, 0).finish());
+    assert!(matches!(server.join().unwrap(), LaunchOutcome::Ended(_)));
+}

@@ -119,7 +119,7 @@ pub fn run_launch(
                         },
                     );
                     let v = correlator.accepted(id, addr.ip(), t);
-                    out = start_session(v, &mut conns, &mut active, timeouts, media.take(), t_ns);
+                    out = start_session(v, &mut conns, &mut active, timeouts, &mut media, t_ns);
                 }
             }
             Some(NetEvent::Data(id, bytes)) => {
@@ -139,7 +139,7 @@ pub fn run_launch(
                                 &mut conns,
                                 &mut active,
                                 timeouts,
-                                media.take(),
+                                &mut media,
                                 t_ns,
                             );
                         }
@@ -208,7 +208,7 @@ fn start_session(
     conns: &mut HashMap<u64, Conn>,
     active: &mut Option<Active>,
     timeouts: Timeouts,
-    media: Option<(SliceKey, Image)>,
+    media: &mut Option<(SliceKey, Image)>,
     now_ns: u64,
 ) -> Option<Output> {
     let Verdict::Paired { client, server } = verdict else {
@@ -225,7 +225,7 @@ fn start_session(
         .get_mut(&client)
         .map(|c| std::mem::take(&mut c.pending))
         .unwrap_or_default();
-    if let Some((key, image)) = media {
+    if let Some((key, image)) = media.take() {
         session = session.with_still_image(key, image);
     }
     let out = session.on_bytes(now_ns, &buffered);

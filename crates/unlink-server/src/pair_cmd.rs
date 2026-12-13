@@ -72,6 +72,13 @@ fn run(
             unlink_proto::media::split_annex_b(&bytes).map_err(|e| format!("test image: {e}"))
         })
         .transpose()?;
+    if let Some(i) = &image {
+        let _ = writeln!(
+            out,
+            "Test image loaded ({} bytes of picture data); it will be sent after launch.",
+            i.video.len()
+        );
+    }
     let key_store = open_raw_store(Slot::ServerKey).map_err(|e| e.to_string())?;
     let trust = TrustStore(open_raw_store(Slot::Trust).map_err(|e| e.to_string())?);
     let trusted = crate::trust::SecretStore::load(&trust)
