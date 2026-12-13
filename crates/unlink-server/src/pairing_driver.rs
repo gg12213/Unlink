@@ -296,6 +296,7 @@ impl<E: InviteOkEncoder> PairingDriver<E> {
             };
             match event {
                 Ok(Some(SessionEvent::Data(d))) => {
+                    tracing::debug!(len = d.len(), "decrypted application data");
                     if let Phase::Pairing { stream, .. } = &mut self.phase {
                         stream.push(&d);
                     }
@@ -303,7 +304,10 @@ impl<E: InviteOkEncoder> PairingDriver<E> {
                 Ok(Some(SessionEvent::Closed)) => {
                     return self.apply(now_ms, Event::PeerClosed, out);
                 }
-                Ok(None) => return,
+                Ok(None) => {
+                    tracing::debug!("tls: waiting for more record bytes");
+                    return;
+                }
                 Err(e) => return self.finish_failed(DriverFailure::Tls(e), out),
             }
             loop {
@@ -313,6 +317,7 @@ impl<E: InviteOkEncoder> PairingDriver<E> {
                 };
                 match next {
                     Ok(Some(m)) => {
+                        tracing::debug!(kind = ?m.message_type, capnp_len = m.capnp.len(), "received control message");
                         if m.message_type == MessageType::Invite {
                             if let Ok(inv) = unlink_proto::pairing::Invite::parse(&m.capnp) {
                                 out.notices.push(Notice::InviteReceived {
@@ -332,7 +337,13 @@ impl<E: InviteOkEncoder> PairingDriver<E> {
                             return;
                         }
                     }
-                    Ok(None) => break,
+                    Ok(None) => {
+                        if let Phase::Pairing { stream, .. } = &self.phase {
+                            let (buffered, word0) = stream.diagnostics();
+                            tracing::debug!(buffered, wrapper_word0 = ?word0.map(|w| format!("{w:#010x}")), "control stream incomplete");
+                        }
+                        break;
+                    }
                     Err(e) => {
                         return self.finish_failed(DriverFailure::Protocol(e.to_string()), out);
                     }
@@ -404,6 +415,7 @@ impl<E: InviteOkEncoder> PairingDriver<E> {
                 build_process_recovered(session_id),
             ),
         };
+        tracing::debug!(kind = ?message_type, capnp_len = capnp.len(), "sending control message");
         let Phase::Pairing {
             session, next_seq, ..
         } = &mut self.phase

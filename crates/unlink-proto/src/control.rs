@@ -12,6 +12,13 @@ use crate::ProtoError;
 pub const PREFIX_LEN: usize = 16;
 const WRAPPER_FLAGS: u32 = 0xc80;
 const WRAPPER_FLAGS_MASK: u32 = 0xff0;
+/// Wrapper length (wrapper + capnp bytes): bits 12.. of word0 with the low two bits of that
+/// field masked off. The headset sets those two bits as flags (seen on `InviteAck`:
+/// `0x0008ac83`, 136 bytes, not 138); the prototype notes say `(word0 >> 12) & 0xffffc`.
+fn wrapped_len(word0: u32) -> usize {
+    ((word0 >> 12) & 0xf_fffc) as usize
+}
+
 const MAX_WRAPPED_LEN: usize = 0xf_ffff; // 20 bits above the 12-bit flag/type field
 
 /// Pairing message kinds (low nibble of wrapper word 0).
@@ -129,7 +136,7 @@ impl ControlMessage {
                 detail: format!("word1 = {}", u32_at(12)),
             });
         }
-        let wrapped = (word0 >> 12) as usize;
+        let wrapped = wrapped_len(word0);
         if wrapped < 8 {
             return Err(ProtoError::Invalid {
                 what: "control wrapper",
@@ -172,6 +179,15 @@ pub struct ControlStream {
 const MAX_MESSAGE: usize = 64 * 1024;
 
 impl ControlStream {
+    /// Bytes buffered and the first wrapper word, for diagnostics (no payload content).
+    pub fn diagnostics(&self) -> (usize, Option<u32>) {
+        let word0 = self
+            .buf
+            .get(8..12)
+            .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
+        (self.buf.len(), word0)
+    }
+
     pub fn push(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
     }
@@ -187,7 +203,7 @@ impl ControlStream {
                 detail: format!("flags {:#05x}", word0 & WRAPPER_FLAGS_MASK),
             });
         }
-        let total = 8 + (word0 >> 12) as usize;
+        let total = 8 + wrapped_len(word0);
         if !(PREFIX_LEN..=MAX_MESSAGE).contains(&total) {
             return Err(ProtoError::Invalid {
                 what: "control wrapper",
@@ -222,6 +238,22 @@ mod tests {
         assert_eq!(&b[..8], &[0x10, 0x01, 0x15, 0x01, 0, 0, 0, 0]);
         assert_eq!(&b[8..16], &[0x81, 0x0c, 0x45, 0x00, 1, 0, 0, 0]);
         assert_eq!(ControlMessage::decode(&b).unwrap(), m);
+    }
+
+    /// Seen on a real headset: `InviteAck` has wrapper word0 `0x0008ac83` and 144 bytes in all.
+    /// The two low bits of the length field are flags, so the length is 136, not 138.
+    #[test]
+    fn length_field_ignores_its_two_flag_bits() {
+        let mut msg = vec![0u8; 144];
+        msg[8..12].copy_from_slice(&0x0008_ac83u32.to_le_bytes());
+        msg[12..16].copy_from_slice(&1u32.to_le_bytes());
+        let decoded = ControlMessage::decode(&msg).unwrap();
+        assert_eq!(decoded.message_type, MessageType::InviteAck);
+        assert_eq!(decoded.capnp.len(), 128);
+        let mut stream = ControlStream::default();
+        stream.push(&msg);
+        assert_eq!(stream.next_message().unwrap().unwrap(), decoded);
+        assert_eq!(stream.next_message().unwrap(), None);
     }
 
     #[test]

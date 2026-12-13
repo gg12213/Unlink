@@ -128,6 +128,7 @@ pub fn run_pairing<E: InviteOkEncoder>(
                 }
             }
             Some(NetEvent::Accepted(stream, addr)) => {
+                tracing::debug!(active = active.is_some(), "socket accepted");
                 if active.is_some() {
                     let _ = stream.shutdown(Shutdown::Both);
                 } else {
@@ -155,6 +156,7 @@ pub fn run_pairing<E: InviteOkEncoder>(
                 }
             }
             Some(NetEvent::Data(id, bytes)) => {
+                tracing::debug!(socket = id, len = bytes.len(), "bytes received");
                 let is_active_client = active.as_ref().is_some_and(|a| a.client == id);
                 if is_active_client {
                     out = active.as_mut().expect("checked").driver.on_bytes(t, &bytes);
@@ -184,6 +186,7 @@ pub fn run_pairing<E: InviteOkEncoder>(
                 }
             }
             Some(NetEvent::Closed(id)) => {
+                tracing::debug!(socket = id, "socket closed by peer");
                 correlator.closed(id);
                 if let Some(a) = &mut active {
                     if id == a.client || id == a.server {
@@ -220,6 +223,11 @@ pub fn run_pairing<E: InviteOkEncoder>(
                     let write = conns
                         .get_mut(&a.server)
                         .map(|c| c.stream.write_all(&out.to_peer));
+                    tracing::debug!(
+                        len = out.to_peer.len(),
+                        ok = matches!(write, Some(Ok(()))),
+                        "wrote to server socket"
+                    );
                     if !matches!(write, Some(Ok(()))) && !a.driver.is_finished() {
                         let more = a.driver.peer_closed(t);
                         out.notices.extend(more.notices);
@@ -257,6 +265,10 @@ fn start_session<E: InviteOkEncoder>(
     out: &mut Output,
     for_driver: &mut bool,
 ) {
+    tracing::debug!(
+        correlated = matches!(verdict, Verdict::Paired { .. }),
+        "socket verdict"
+    );
     let Verdict::Paired { client, server } = verdict else {
         return;
     };
