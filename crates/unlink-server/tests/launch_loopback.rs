@@ -89,7 +89,7 @@ fn simulated_headset_completes_the_launch_handshake_and_leaves() {
     q.send(MessageType::Invite, invite());
     let ok = q.expect();
     assert_eq!((ok.message_type, ok.seq), (MessageType::InviteOk, 0));
-    assert_eq!(ok.body, build_stream_ok());
+    assert_eq!(ok.body, build_stream_ok(72));
     q.send(MessageType::InviteAck, Builder::new(2, 2).finish());
     let cg = q.expect();
     assert_eq!(
@@ -261,6 +261,7 @@ fn the_still_image_arrives_decryptable_after_the_headset_completes_startup() {
                 key: media_key(&secret),
                 video: unlink_server::control_session::Video::Still(image),
                 fps: 15,
+                refresh_hz: 72,
                 tone: false,
             }),
             &mut |_| {},

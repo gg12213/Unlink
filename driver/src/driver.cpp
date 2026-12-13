@@ -42,6 +42,7 @@ void log(const char* message) { vr::VRDriverLog()->Log(message); }
 
 // Size of one eye's picture; the stream is both eyes side by side. Set from the driver settings
 // before SteamVR asks (eye_width, eye_height).
+uint32_t g_fps = 72;
 uint32_t g_eye_w = 960;
 uint32_t g_eye_h = 1088;
 
@@ -135,7 +136,7 @@ public:
         p->SetStringProperty(c, vr::Prop_NamedIconPathDeviceSearching_String,
                              "{oculus}/icons/quest_headset_searching.gif");
         p->SetFloatProperty(c, vr::Prop_UserIpdMeters_Float, 0.064f);
-        p->SetFloatProperty(c, vr::Prop_DisplayFrequency_Float, 72.0f);
+        p->SetFloatProperty(c, vr::Prop_DisplayFrequency_Float, float(g_fps));
         p->SetBoolProperty(c, vr::Prop_IsOnDesktop_Bool, false);
         log("Unlink headset activated.");
         return vr::VRInitError_None;
@@ -325,6 +326,7 @@ public:
         uint32_t mbps = uint32_t(vr::VRSettings()->GetInt32("driver_unlink", "bitrate_mbps"));
         if (mbps < 5 || mbps > 500) mbps = 100;
         fps_ = fps;
+        g_fps = fps;
         mbps_ = mbps;
 
         {

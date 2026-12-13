@@ -21,17 +21,17 @@ pub const STREAM_OK_LIST_B: [u16; 2] = [0, 2];
 /// PC -> Quest raw `OK` (root data15/ptr4, 200 bytes with the segment table; 216 framed).
 ///
 /// Observed constants in the data words: u16@0 = 3, u16@2 = 1, u16@4 = 15, u16@6 = 1,
-/// u64@8 = 1, u64@16 = 72, u64@24 = 1, u16@32 = 1, u16@34 = 2, u32@92 = 1; the rest is zero.
+/// u64@8 = 1, u64@16 = the display refresh rate in Hz (72 in two captures, 120 in a 120 Hz one), u64@24 = 1, u16@32 = 1, u16@34 = 2, u32@92 = 1; the rest is zero.
 /// ptr1 = `STREAM_OK_LIST_A`, ptr2 = the text `"TCP"`, ptr3 = `STREAM_OK_LIST_B`, ptr0 null.
 /// Objects are placed in the reference order (list A, list B, text). [I] for every value.
-pub fn build_stream_ok() -> Vec<u8> {
+pub fn build_stream_ok(refresh_hz: u32) -> Vec<u8> {
     let mut b = Builder::new(15, 4);
     b.set_u16(0, 3)
         .set_u16(2, 1)
         .set_u16(4, 15)
         .set_u16(6, 1)
         .set_u64(8, 1)
-        .set_u64(16, 72)
+        .set_u64(16, u64::from(refresh_hz))
         .set_u64(24, 1)
         .set_u16(32, 1)
         .set_u16(34, 2)
@@ -111,7 +111,7 @@ mod tests {
 
     #[test]
     fn stream_ok_has_the_reference_shape() {
-        let bytes = build_stream_ok();
+        let bytes = build_stream_ok(72);
         assert_eq!(bytes.len(), 200, "216 framed");
         let w = |i: usize| u64::from_le_bytes(bytes[8 + i * 8..16 + i * 8].try_into().unwrap());
         assert_eq!(&bytes[..8], &[0, 0, 0, 0, 24, 0, 0, 0]);
@@ -131,8 +131,17 @@ mod tests {
     }
 
     #[test]
+    fn stream_ok_carries_the_refresh_rate() {
+        let bytes = build_stream_ok(120);
+        assert_eq!(
+            u64::from_le_bytes(bytes[8 + 24..8 + 32].try_into().unwrap()),
+            120
+        );
+    }
+
+    #[test]
     fn stream_ok_reads_back() {
-        let bytes = build_stream_ok();
+        let bytes = build_stream_ok(72);
         let root = Message::parse(&bytes).unwrap().root().unwrap();
         assert_eq!((root.data_words(), root.pointer_count()), (15, 4));
         assert_eq!(root.byte_list_ptr(2).unwrap().unwrap(), b"TCP\0");

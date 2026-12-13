@@ -68,6 +68,10 @@ pub struct SessionArgs {
     /// Frames per second for `--test-pattern`.
     #[arg(long, default_value_t = 30)]
     pub fps: u32,
+    /// Display refresh rate announced to the headset: 72, 80, 90 or 120. The SteamVR driver's
+    /// `fps` setting should match it.
+    #[arg(long, default_value_t = 72, value_parser = clap::value_parser!(u32).range(72..=120))]
+    pub refresh_hz: u32,
     /// Take pictures from the SteamVR driver over the local link instead of a test source.
     #[arg(long, conflicts_with_all = ["test_image", "test_pattern"])]
     pub driver_link: bool,

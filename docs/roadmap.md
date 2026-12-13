@@ -89,3 +89,11 @@ source on Linux. No driver signing needed.
 SteamVR's own motion smoothing is a SteamVR setting that works with any headset, and SteamVR
 already initialises it with our driver. The headset also reprojects each picture to the newest head
 pose using the render pose we send. Neither is something the driver adds.
+
+## Refresh rate (120 Hz)
+
+The raw `OK` message carries the display refresh rate (see `docs/protocol/12-stream-settings.md`).
+`unlink run --refresh-hz 72|80|90|120` now sends it (default 72), and the driver's `fps` setting
+sets `Prop_DisplayFrequency_Float`. Set both to the same value, for example `--refresh-hz 120`
+with `fps` 120. Unverified on a headset: whether the headset switches to the rate, and whether
+the encoder keeps up (the performance panel's "Encode time" must stay under the frame time).

@@ -74,6 +74,10 @@ pub fn run(opts: &SessionArgs, out: &mut impl Write, err: &mut impl Write) -> u8
 }
 
 fn start(mode: Mode, opts: &SessionArgs, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    if ![72, 80, 90, 120].contains(&opts.refresh_hz) {
+        let _ = writeln!(err, "error: --refresh-hz must be 72, 80, 90 or 120.");
+        return EXIT_INVALID_INPUT;
+    }
     let address = match resolve_address(opts.address) {
         Ok(a) => a,
         Err(msg) => {
@@ -116,6 +120,7 @@ struct Context {
     identity_key: Vec<u8>,
     video: Option<Source>,
     fps: u32,
+    refresh_hz: u32,
     tone: bool,
     show_tracking: bool,
 }
@@ -132,31 +137,35 @@ enum Source {
 
 impl Source {
     /// This attempt's media: the key comes from this attempt's pairing secret.
-    fn media(&self, secret: &[u8; 64], fps: u32, tone: bool) -> Media {
+    fn media(&self, secret: &[u8; 64], fps: u32, refresh_hz: u32, tone: bool) -> Media {
         let key = unlink_proto::media::media_key(secret);
         match self {
             Source::Still(image) => Media {
                 key,
                 video: Video::Still(image.clone()),
                 fps: 15,
+                refresh_hz,
                 tone,
             },
             Source::Silent => Media {
                 key,
                 video: Video::None,
                 fps,
+                refresh_hz,
                 tone,
             },
             Source::Driver(feed) => Media {
                 key,
                 video: Video::Stream(feed.source()),
                 fps: feed.fps().unwrap_or(fps),
+                refresh_hz,
                 tone,
             },
             Source::Live(live) => Media {
                 key,
                 video: Video::Live(live.source()),
                 fps,
+                refresh_hz,
                 tone,
             },
         }
@@ -298,6 +307,7 @@ fn serve_all(mode: Mode, opts: &SessionArgs, out: &mut impl Write) -> Result<u8,
         identity_key,
         video,
         fps: opts.fps,
+        refresh_hz: opts.refresh_hz,
         tone: opts.test_tone,
         show_tracking: opts.show_tracking,
     };
@@ -448,7 +458,7 @@ fn attempt(ctx: &Context, mode: Mode, out: &mut impl Write) -> Result<Attempt, S
             let media = ctx
                 .video
                 .as_ref()
-                .map(|v| v.media(&p.streaming_secret.0, ctx.fps, ctx.tone));
+                .map(|v| v.media(&p.streaming_secret.0, ctx.fps, ctx.refresh_hz, ctx.tone));
             let cancelled = serve_launch(
                 launch_listener,
                 ctx.tx.clone(),

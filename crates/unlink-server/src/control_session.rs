@@ -208,6 +208,8 @@ pub struct Media {
     pub key: SliceKey,
     pub video: Video,
     pub fps: u32,
+    /// Display refresh rate announced to the headset in the raw `OK` (72, 80, 90 or 120).
+    pub refresh_hz: u32,
     /// Also play the diagnostic tone.
     pub tone: bool,
 }
@@ -290,6 +292,7 @@ pub struct ControlSession {
     clock_samples: Vec<(i64, i64)>,
     pending_echo: Option<(u32, i64)>,
     media_key: Option<SliceKey>,
+    refresh_hz: u32,
     /// The picture sent next (and repeated until the source supplies a newer one).
     current: Option<Image>,
     current_pose: Option<unlink_proto::tracking::Pose>,
@@ -349,6 +352,7 @@ impl ControlSession {
             clock_samples: Vec::new(),
             pending_echo: None,
             media_key: None,
+            refresh_hz: 72,
             current: None,
             current_pose: None,
             current_size: None,
@@ -391,6 +395,7 @@ impl ControlSession {
         };
         s.frame_interval_ns = 1_000_000_000 / u64::from(media.fps.clamp(1, 240));
         s.tone = media.tone;
+        s.refresh_hz = media.refresh_hz;
         s
     }
 
@@ -668,7 +673,7 @@ impl ControlSession {
             (Stage::AwaitInvite, MessageType::Invite) => match read_invite_session(&m.body) {
                 Ok(s) => {
                     self.session = s;
-                    self.send_plain(MessageType::InviteOk, build_stream_ok(), out);
+                    self.send_plain(MessageType::InviteOk, build_stream_ok(self.refresh_hz), out);
                     self.advance(now, Stage::AwaitInviteAck, out);
                 }
                 Err(e) => self.fail(
@@ -1043,7 +1048,7 @@ mod tests {
                 (3, MessageType::Echo)
             ]
         );
-        assert_eq!(sent[0].body, build_stream_ok());
+        assert_eq!(sent[0].body, build_stream_ok(72));
         assert_eq!(read_invite_session(&sent[1].body).unwrap().0, 3);
         let root = unlink_proto::capnp::Message::parse(&sent[1].body)
             .unwrap()
@@ -1587,6 +1592,7 @@ mod tests {
             key: media::media_key(&secret),
             video: Video::Live(source),
             fps: 30,
+            refresh_hz: 72,
             tone: false,
         });
         let sent = handshake(&mut s);
@@ -1630,6 +1636,7 @@ mod tests {
             key: media::media_key(&secret),
             video: Video::Live(source),
             fps: 30,
+            refresh_hz: 72,
             tone: false,
         });
         let sent = handshake(&mut s);
@@ -1679,6 +1686,7 @@ mod tests {
             key: media::media_key(&secret),
             video: Video::Stream(source),
             fps: 30,
+            refresh_hz: 72,
             tone: false,
         });
         let sent = handshake(&mut s);
