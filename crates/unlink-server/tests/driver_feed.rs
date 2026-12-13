@@ -144,6 +144,22 @@ fn driver_frames_become_pictures_only_while_the_headset_is_ready() {
     assert!(source().is_some());
     assert!(source().is_none());
 
+    // Predicted pictures follow their keyframe, each once and in order.
+    let delta = |id, byte| Frame {
+        frame_id: id,
+        keyframe: false,
+        render_pose: None,
+        data: vec![0, 0, 0, 1, 2, 1, byte],
+    };
+    driver.send(Message::Frame(frame(6)));
+    driver.send(Message::Frame(delta(7, 0xa1)));
+    driver.send(Message::Frame(delta(8, 0xa2)));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!source().unwrap().image.config.is_empty());
+    assert_eq!(source().unwrap().image.video.last(), Some(&0xa1));
+    assert_eq!(source().unwrap().image.video.last(), Some(&0xa2));
+    assert!(source().is_none());
+
     // Garbage that is not an access unit is ignored.
     driver.send(Message::Frame(Frame {
         frame_id: 5,

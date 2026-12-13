@@ -256,7 +256,8 @@ private:
         // picture under the limit (238 KB) and real content well under it. Costs sharpness; revisit once a
         // picture can span several frames.
         set_codec("CODECAPI_AVEncVideoMinQP", CODECAPI_AVEncVideoMinQP, VT_UI4, params_.min_qp);
-        set_codec("CODECAPI_AVEncMPVGOPSize", CODECAPI_AVEncMPVGOPSize, VT_UI4, (params_.fps ? params_.fps : 72) * 3600u);
+        set_codec("CODECAPI_AVEncMPVGOPSize", CODECAPI_AVEncMPVGOPSize, VT_UI4,
+                  params_.intra_only ? 1u : (params_.fps ? params_.fps : 72) * 3600u);
         set_codec("CODECAPI_AVEncMPVDefaultBPictureCount", CODECAPI_AVEncMPVDefaultBPictureCount, VT_UI4, 0);
         HRESULT hr = transform_->SetOutputType(0, out.Get(), 0);
         if (FAILED(hr)) {

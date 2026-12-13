@@ -16,6 +16,10 @@ struct EncoderParams {
     uint32_t fps = 72;
     uint32_t bitrate_kbps = 100000;
     uint32_t min_qp = 36;  // quality floor that keeps keyframes inside the single-frame limit
+    // Every picture a keyframe. The headset-side handling of predicted pictures (frame-type flags in
+    // the metadata) is unverified; intra-only streams are what has been seen working, and a lost
+    // picture cannot corrupt the next one.
+    bool intra_only = true;
 };
 
 struct EncodedFrame {

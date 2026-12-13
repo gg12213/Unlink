@@ -185,6 +185,10 @@ pub enum Video {
     Still(Image),
     /// A live source, polled when a frame is due (`None` repeats the last picture).
     Live(Box<dyn FnMut() -> Option<Picture> + Send>),
+    /// An ordered stream with inter-frame prediction: every picture exactly once, in order,
+    /// sent as soon as it is available, never repeated (a repeated delta picture corrupts the
+    /// headset decoder). The first picture must be a keyframe with parameter sets.
+    Stream(Box<dyn FnMut() -> Option<Picture> + Send>),
 }
 
 impl std::fmt::Debug for Video {
@@ -193,6 +197,7 @@ impl std::fmt::Debug for Video {
             Video::None => "Video::None",
             Video::Still(_) => "Video::Still",
             Video::Live(_) => "Video::Live",
+            Video::Stream(_) => "Video::Stream",
         })
     }
 }
@@ -293,6 +298,7 @@ pub struct ControlSession {
     video_due: Option<u64>,
     video_started: bool,
     dropped_frames: u64,
+    stream: bool,
     frame_index: u64,
     slice_seq: u32,
     next_frame_at: u64,
@@ -350,6 +356,7 @@ impl ControlSession {
             video_due: None,
             video_started: false,
             dropped_frames: 0,
+            stream: false,
             frame_index: 0,
             slice_seq: 0,
             next_frame_at: 0,
@@ -376,6 +383,11 @@ impl ControlSession {
             Video::None => self,
             Video::Still(image) => self.with_still_image(media.key, image),
             Video::Live(source) => self.with_frame_source(media.key, source),
+            Video::Stream(source) => {
+                let mut s = self.with_frame_source(media.key, source);
+                s.stream = true;
+                s
+            }
         };
         s.frame_interval_ns = 1_000_000_000 / u64::from(media.fps.clamp(1, 240));
         s.tone = media.tone;
@@ -837,6 +849,25 @@ impl ControlSession {
         let Some(due) = self.video_due else {
             return;
         };
+        if self.stream {
+            if now < due {
+                return;
+            }
+            // Send everything that is ready, in order (a small backlog drains at once).
+            for _ in 0..4 {
+                let Some(next) = self.source.as_mut().and_then(|s| (s.0)()) else {
+                    break;
+                };
+                self.current = Some(next.image);
+                self.current_pose = next.pose;
+                self.current_size = next.size;
+                self.send_current(now, offset, out);
+                if self.failure.is_some() {
+                    break;
+                }
+            }
+            return;
+        }
         if now < due || (self.video_started && now < self.next_frame_at) {
             return;
         }
@@ -847,6 +878,10 @@ impl ControlSession {
                 self.current_size = next.size;
             }
         }
+        self.send_current(now, offset, out);
+    }
+
+    fn send_current(&mut self, now: u64, offset: i64, out: &mut Output) {
         let (Some(key), Some(image)) = (self.media_key.as_ref(), self.current.as_ref()) else {
             return;
         };
@@ -1614,6 +1649,50 @@ mod tests {
             4,
             "the next small picture goes out as a first frame"
         );
+    }
+
+    #[test]
+    fn a_stream_sends_each_picture_once_in_order_and_never_repeats() {
+        let secret = [7u8; 64];
+        let key = media::media_key(&secret);
+        let mut queue: std::collections::VecDeque<u8> = [1u8, 2, 3].into();
+        let source: Box<dyn FnMut() -> Option<Picture> + Send> = Box::new(move || {
+            queue.pop_front().map(|n| {
+                Picture::new(Image {
+                    config: if n == 1 {
+                        tiny_image().config
+                    } else {
+                        Vec::new()
+                    },
+                    video: vec![n; 16],
+                })
+            })
+        });
+        let mut s = ControlSession::new(Timeouts::default(), 0).with_media(Media {
+            key: media::media_key(&secret),
+            video: Video::Stream(source),
+            fps: 30,
+            tone: false,
+        });
+        let sent = handshake(&mut s);
+        let origin = probe_origin(&sent);
+        s.on_bytes(20 * MS, &quest(4, MessageType::Echo, vec![]));
+        let theirs = origin + 5 * MS as i64;
+        s.on_bytes(25 * MS, &echo_reply(1, origin, theirs, theirs));
+        s.on_bytes(30 * MS, &headset_offer(0));
+        let now = 2030 * MS;
+        // The whole backlog goes out in one tick, in order.
+        let frames = decrypt_slices(&topic_frames(&s.tick(now).to_peer), &key);
+        let pictures: Vec<u8> = frames
+            .iter()
+            .filter(|f| f.1.len() == 16)
+            .map(|f| f.1[0])
+            .collect();
+        assert_eq!(pictures, [1, 2, 3]);
+        // Nothing new: nothing is sent, however long we wait.
+        for k in 1..=5 {
+            assert!(s.tick(now + k * 100 * MS).to_peer.is_empty(), "no repeats");
+        }
     }
 
     fn started_session(s: &mut ControlSession) -> i64 {

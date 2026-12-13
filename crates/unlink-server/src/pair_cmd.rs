@@ -120,7 +120,7 @@ impl Source {
             },
             Source::Driver(feed) => Media {
                 key,
-                video: Video::Live(feed.source()),
+                video: Video::Stream(feed.source()),
                 fps: feed.fps().unwrap_or(fps),
                 tone,
             },
