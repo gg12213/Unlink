@@ -64,4 +64,5 @@ milestone needs them. Docs in `docs/` here are the public sanitized subset.
 Milestone 1 (done): CLI skeleton and the transport/slice/control/pairing-code codecs.
 Milestone 2 (done): single-segment Cap'n Proto reader/builder and typed pairing messages (no `InviteOk`: it needs a captured template; see `pairing.rs`).
 Milestone 3 (done): mDNS codec (`unlink-proto::mdns`), the PC-side Air Link advertisement responder, and `unlink advertise` (diagnostic; the PC advertises, headsets do not, so `devices` stays unimplemented).
-Next: the pairing state machine and credential store.
+Milestone 4 (done): pure pairing state machine (`pairing_machine.rs`): injected clock, per-stage timeouts, terminal-state idempotence, certificate-mismatch vs timeout distinction. Its code-display/confirmation gating is an assumption pending a live run.
+Next: credential store (DPAPI / Secret Service, `forget`), then the TLS listener driver and reconnect logic.
