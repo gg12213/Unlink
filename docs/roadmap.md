@@ -6,14 +6,21 @@ stands between that and something that feels like a native PC link.
 
 ## Findings that shape the next steps
 
-- **Official streams are multi-slice.** The headset's video topics are `SLICE0` to `SLICE3`
-  (ids 10 to 13). In an official Air Link capture the PC sent about 5,000 slice frames with about
-  193 MB of payload (an average near 38 KB). A frame on one topic is limited to 262,140 bytes
-  (65,535 words), so a large picture is most likely split into up to four HEVC slices, one per
-  topic. We only use `SLICE0`, which is why every picture has to fit in 262 KB and why quality is
-  poor: all-intra pictures at that size cap the useful bitrate far below the encoder's setting.
-  This is the single biggest quality lever. It needs the per-slice metadata worked out and a
-  hardware test.
+- **The official stream sends one video frame per picture.** In the official Air Link capture
+  (a SteamVR launch, 1,697 pictures) every picture is a table record, a metadata record and
+  exactly one video frame on `SLICE0`: no picture is split across frames or topics. Video frames
+  have a median of about 125 KB, a 95th percentile near 170 KB and a maximum of 237,652 bytes,
+  about 65 Mb/s at 72 pictures per second, comfortably under the 262,140-byte frame limit. An
+  earlier version of these notes guessed that a larger picture would be split over `SLICE0` to
+  `SLICE3` (ids 10 to 13); the capture gives no evidence for that, so no splitting is built. The
+  class byte (`0x10` or `0x18`) only marks whether the payload is padded. Whether the official
+  stack ever exceeds one frame at its 200 Mb/s setting is unknown: the capture does not reach it.
+- **Why our pictures are poor.** We send all-intra pictures, and intra pictures at this size are far
+  less efficient than the predicted pictures the official stream evidently uses (its sizes are
+  uniform, which is what constant-bit-rate predicted coding looks like). One frame can carry about
+  151 Mb/s at 72 pictures per second, so predicted pictures at 100 to 140 Mb/s fit without any
+  splitting, while 200 Mb/s needs a way to send more than 262,140 bytes that nothing here has
+  verified.
 - **Predicted pictures are unverified.** Intra-only streams are what has been seen working. Each
   frame-type flag in the 200-byte metadata record, and what the headset does with P pictures, has
   to be checked on hardware. P pictures are several times more efficient than intra at the same
@@ -53,8 +60,8 @@ Notes from reading the Windows driver source of ALVR; none of its code is used h
 | --- | --- |
 | Reduce latency: TCP no-delay on headset sockets, picture sent within about a millisecond of arrival | done, not measured |
 | Start without `--address` (picked from the default route) | done |
-| Multi-slice (four topics) | researched only |
-| Predicted pictures | plumbing done, headset behaviour unverified |
+| Splitting a picture over several frames or topics | not built: the official capture never does it |
+| Predicted pictures (the real route to better quality) | plumbing and driver settings done; needs a hardware test |
 | Pose history for the render pose | not started |
 | Adaptive bitrate | not started |
 | Real floor and boundary | unknown whether the headset sends it |
