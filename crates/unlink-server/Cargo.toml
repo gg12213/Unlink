@@ -16,6 +16,7 @@ thiserror = "2.0.21"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 unlink-proto = { version = "0.1.0", path = "../unlink-proto" }
+unlink-tls = { version = "0.1.0", path = "../unlink-tls" }
 
 [lints]
 workspace = true

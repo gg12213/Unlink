@@ -95,12 +95,82 @@ pub enum StoreError {
     Io(String),
 }
 
+/// Which secret a store slot holds. Each slot is a separate OS credential or file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    /// The paired headset's trust record.
+    Trust,
+    /// The server's TLS private key.
+    ServerKey,
+}
+
+impl Slot {
+    fn account(self) -> &'static str {
+        match self {
+            Slot::Trust => ACCOUNT,
+            Slot::ServerKey => "server-identity",
+        }
+    }
+
+    fn file_name(self) -> &'static str {
+        match self {
+            Slot::Trust => "trust",
+            Slot::ServerKey => "identity",
+        }
+    }
+}
+
+/// Raw protected storage for one opaque secret.
+pub trait RawStore {
+    fn get(&self) -> Result<Option<Vec<u8>>, StoreError>;
+    fn put(&self, bytes: &[u8]) -> Result<(), StoreError>;
+    /// Returns whether a secret existed.
+    fn remove(&self) -> Result<bool, StoreError>;
+}
+
 /// Storage for the single paired-headset record.
 pub trait SecretStore {
     fn load(&self) -> Result<Option<TrustRecord>, StoreError>;
     fn save(&self, record: &TrustRecord) -> Result<(), StoreError>;
     /// Returns whether a record existed.
     fn delete(&self) -> Result<bool, StoreError>;
+}
+
+impl<T: RawStore> SecretStore for T {
+    fn load(&self) -> Result<Option<TrustRecord>, StoreError> {
+        self.get()?.as_deref().map(TrustRecord::decode).transpose()
+    }
+    fn save(&self, record: &TrustRecord) -> Result<(), StoreError> {
+        self.put(&record.encode())
+    }
+    fn delete(&self) -> Result<bool, StoreError> {
+        self.remove()
+    }
+}
+
+/// Adapts a boxed raw store into a trust-record store.
+pub struct TrustStore(pub Box<dyn RawStore>);
+
+impl std::fmt::Debug for TrustStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TrustStore")
+    }
+}
+
+impl SecretStore for TrustStore {
+    fn load(&self) -> Result<Option<TrustRecord>, StoreError> {
+        self.0
+            .get()?
+            .as_deref()
+            .map(TrustRecord::decode)
+            .transpose()
+    }
+    fn save(&self, record: &TrustRecord) -> Result<(), StoreError> {
+        self.0.put(&record.encode())
+    }
+    fn delete(&self) -> Result<bool, StoreError> {
+        self.0.remove()
+    }
 }
 
 /// OS-protected storage.
@@ -110,7 +180,7 @@ pub struct KeyringStore {
 }
 
 impl KeyringStore {
-    /// Use a non-default account name (tests use this so they never touch a real pairing).
+    /// Use a specific account name (a slot, or a test-only name that never touches a real pairing).
     pub fn with_account(account: impl Into<String>) -> Self {
         Self {
             account: Some(account.into()),
@@ -135,22 +205,20 @@ fn map_keyring(e: keyring::Error) -> StoreError {
     }
 }
 
-impl SecretStore for KeyringStore {
-    fn load(&self) -> Result<Option<TrustRecord>, StoreError> {
+impl RawStore for KeyringStore {
+    fn get(&self) -> Result<Option<Vec<u8>>, StoreError> {
         match self.entry()?.get_secret() {
-            Ok(bytes) => TrustRecord::decode(&bytes).map(Some),
+            Ok(bytes) => Ok(Some(bytes)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(map_keyring(e)),
         }
     }
 
-    fn save(&self, record: &TrustRecord) -> Result<(), StoreError> {
-        self.entry()?
-            .set_secret(&record.encode())
-            .map_err(map_keyring)
+    fn put(&self, bytes: &[u8]) -> Result<(), StoreError> {
+        self.entry()?.set_secret(bytes).map_err(map_keyring)
     }
 
-    fn delete(&self) -> Result<bool, StoreError> {
+    fn remove(&self) -> Result<bool, StoreError> {
         match self.entry()?.delete_credential() {
             Ok(()) => Ok(true),
             Err(keyring::Error::NoEntry) => Ok(false),
@@ -171,19 +239,19 @@ impl FileStore {
         Self { path }
     }
 
-    /// Default location: `$XDG_STATE_HOME/unlink/trust` or `$HOME/.local/state/unlink/trust`.
-    pub fn default_path() -> Option<PathBuf> {
+    /// Default location: `$XDG_STATE_HOME/unlink/<slot file>` or `$HOME/.local/state/unlink/<slot file>`.
+    pub fn default_path(slot: Slot) -> Option<PathBuf> {
         let base = std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-        Some(base.join("unlink").join("trust"))
+        Some(base.join("unlink").join(slot.file_name()))
     }
 }
 
 #[cfg(unix)]
-impl SecretStore for FileStore {
-    fn load(&self) -> Result<Option<TrustRecord>, StoreError> {
+impl RawStore for FileStore {
+    fn get(&self) -> Result<Option<Vec<u8>>, StoreError> {
         use std::os::unix::fs::PermissionsExt;
         match std::fs::read(&self.path) {
             Ok(bytes) => {
@@ -193,18 +261,18 @@ impl SecretStore for FileStore {
                     .mode();
                 if mode & 0o077 != 0 {
                     return Err(StoreError::Unavailable(format!(
-                        "the pairing file is accessible to other users (mode {:o}); fix its permissions or run `unlink forget`",
+                        "the secret file is accessible to other users (mode {:o}); fix its permissions or run `unlink forget`",
                         mode & 0o777
                     )));
                 }
-                TrustRecord::decode(&bytes).map(Some)
+                Ok(Some(bytes))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(io(e)),
         }
     }
 
-    fn save(&self, record: &TrustRecord) -> Result<(), StoreError> {
+    fn put(&self, bytes: &[u8]) -> Result<(), StoreError> {
         use std::io::Write;
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
         let dir = self
@@ -216,7 +284,7 @@ impl SecretStore for FileStore {
             .mode(0o700)
             .create(dir)
             .map_err(io)?;
-        // Write a sibling temp file with owner-only mode, then rename: never a partial or world-readable record.
+        // Write a sibling temp file with owner-only mode, then rename: never a partial or world-readable secret.
         let tmp = self.path.with_extension("tmp");
         let mut f = std::fs::OpenOptions::new()
             .write(true)
@@ -225,13 +293,11 @@ impl SecretStore for FileStore {
             .mode(0o600)
             .open(&tmp)
             .map_err(io)?;
-        f.write_all(&record.encode())
-            .and_then(|()| f.sync_all())
-            .map_err(io)?;
+        f.write_all(bytes).and_then(|()| f.sync_all()).map_err(io)?;
         std::fs::rename(&tmp, &self.path).map_err(io)
     }
 
-    fn delete(&self) -> Result<bool, StoreError> {
+    fn remove(&self) -> Result<bool, StoreError> {
         match std::fs::remove_file(&self.path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -241,14 +307,14 @@ impl SecretStore for FileStore {
 }
 
 #[cfg(not(unix))]
-impl SecretStore for FileStore {
-    fn load(&self) -> Result<Option<TrustRecord>, StoreError> {
+impl RawStore for FileStore {
+    fn get(&self) -> Result<Option<Vec<u8>>, StoreError> {
         Err(non_unix())
     }
-    fn save(&self, _: &TrustRecord) -> Result<(), StoreError> {
+    fn put(&self, _: &[u8]) -> Result<(), StoreError> {
         Err(non_unix())
     }
-    fn delete(&self) -> Result<bool, StoreError> {
+    fn remove(&self) -> Result<bool, StoreError> {
         Err(non_unix())
     }
 }
@@ -272,20 +338,15 @@ pub struct MemoryStore {
     slot: Mutex<Option<Vec<u8>>>,
 }
 
-impl SecretStore for MemoryStore {
-    fn load(&self) -> Result<Option<TrustRecord>, StoreError> {
-        self.slot
-            .lock()
-            .expect("lock")
-            .as_deref()
-            .map(TrustRecord::decode)
-            .transpose()
+impl RawStore for MemoryStore {
+    fn get(&self) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.slot.lock().expect("lock").clone())
     }
-    fn save(&self, record: &TrustRecord) -> Result<(), StoreError> {
-        *self.slot.lock().expect("lock") = Some(record.encode());
+    fn put(&self, bytes: &[u8]) -> Result<(), StoreError> {
+        *self.slot.lock().expect("lock") = Some(bytes.to_vec());
         Ok(())
     }
-    fn delete(&self) -> Result<bool, StoreError> {
+    fn remove(&self) -> Result<bool, StoreError> {
         Ok(self.slot.lock().expect("lock").take().is_some())
     }
 }
@@ -297,23 +358,28 @@ impl MemoryStore {
     }
 }
 
-/// Choose the store from the environment: protected storage unless the operator
+/// Open the raw store for a slot: protected storage unless the operator
 /// explicitly asked for the file fallback.
-pub fn open_default_store() -> Result<Box<dyn SecretStore>, StoreError> {
+pub fn open_raw_store(slot: Slot) -> Result<Box<dyn RawStore>, StoreError> {
     match std::env::var("UNLINK_STORE").as_deref() {
         Ok("file") => {
-            let path = FileStore::default_path().ok_or_else(|| {
+            let path = FileStore::default_path(slot).ok_or_else(|| {
                 StoreError::Unavailable(
                     "cannot locate a state directory: set HOME or XDG_STATE_HOME".into(),
                 )
             })?;
             Ok(Box::new(FileStore::new(path)))
         }
-        Ok("") | Err(_) => Ok(Box::new(KeyringStore::default())),
+        Ok("") | Err(_) => Ok(Box::new(KeyringStore::with_account(slot.account()))),
         Ok(other) => Err(StoreError::Unavailable(format!(
             "UNLINK_STORE={other} is not recognized; use `file` or leave it unset"
         ))),
     }
+}
+
+/// The trust-record store.
+pub fn open_default_store() -> Result<Box<dyn SecretStore>, StoreError> {
+    Ok(Box::new(TrustStore(open_raw_store(Slot::Trust)?)))
 }
 
 #[cfg(test)]

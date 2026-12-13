@@ -19,11 +19,15 @@
 //! Status: verified against OpenSSL's `s_client` in `tests/openssl_interop.rs`
 //! (when OpenSSL is installed). Not yet verified against a headset.
 
+mod cert;
 mod handshake;
 mod prf;
 mod record;
 mod server;
 
+pub use cert::{
+    GeneratedIdentity, IdentityError, generate_identity, identity_from_key, self_signed_certificate,
+};
 pub use record::MAX_PLAINTEXT;
 pub use server::{Established, Randomness, ServerHandshake, ServerIdentity, Session, SessionEvent};
 

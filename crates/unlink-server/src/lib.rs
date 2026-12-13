@@ -8,6 +8,7 @@
 pub mod cli;
 pub mod commands;
 pub mod discovery;
+pub mod identity;
 pub mod mdns_io;
 pub mod pairing_machine;
 pub mod trust;

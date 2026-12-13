@@ -1595,6 +1595,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unlink-proto",
+ "unlink-tls",
 ]
 
 [[package]]

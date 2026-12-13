@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 aes-gcm = "0.11.1"
-getrandom = "0.4.4"
+getrandom = { version = "0.4", features = ["sys_rng"] }
 hmac = "0.13.0"
 rsa = { version = "0.10", features = ["pkcs1v15"] }
 sha2 = "0.11.0"
@@ -21,3 +21,4 @@ workspace = true
 
 [dev-dependencies]
 rsa = { version = "0.10", features = ["pkcs1v15"] }
+x509-cert = { version = "0.3", features = ["std"] }
