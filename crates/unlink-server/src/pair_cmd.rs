@@ -22,6 +22,8 @@ use crate::mdns_io::{MulticastSocket, serve};
 use crate::pairing_driver::{DriverConfig, Notice, OfficialInviteOk, PairingDriver};
 use crate::pairing_machine::{Secret64, Timeouts};
 use crate::trust::{Slot, TrustRecord, TrustStore, open_raw_store};
+use unlink_proto::media::Image;
+use unlink_proto::slice::SliceKey;
 
 fn now_unix() -> i64 {
     SystemTime::now()
@@ -33,6 +35,7 @@ pub fn pair(
     address: Ipv4Addr,
     port: u16,
     launch_port: u16,
+    test_image: Option<&std::path::Path>,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> u8 {
@@ -47,7 +50,7 @@ pub fn pair(
         );
         return EXIT_INVALID_INPUT;
     }
-    match run(address, port, launch_port, out) {
+    match run(address, port, launch_port, test_image, out) {
         Ok(code) => code,
         Err(msg) => {
             let _ = writeln!(err, "error: {msg}");
@@ -56,7 +59,19 @@ pub fn pair(
     }
 }
 
-fn run(address: Ipv4Addr, port: u16, launch_port: u16, out: &mut impl Write) -> Result<u8, String> {
+fn run(
+    address: Ipv4Addr,
+    port: u16,
+    launch_port: u16,
+    test_image: Option<&std::path::Path>,
+    out: &mut impl Write,
+) -> Result<u8, String> {
+    let image = test_image
+        .map(|p| {
+            let bytes = std::fs::read(p).map_err(|e| format!("cannot read the test image: {e}"))?;
+            unlink_proto::media::split_annex_b(&bytes).map_err(|e| format!("test image: {e}"))
+        })
+        .transpose()?;
     let key_store = open_raw_store(Slot::ServerKey).map_err(|e| e.to_string())?;
     let trust = TrustStore(open_raw_store(Slot::Trust).map_err(|e| e.to_string())?);
     let trusted = crate::trust::SecretStore::load(&trust)
@@ -178,7 +193,8 @@ fn run(address: Ipv4Addr, port: u16, launch_port: u16, out: &mut impl Write) -> 
                 "Waiting for the headset's launch connection (streaming is not implemented yet). Press Ctrl-C to stop."
             );
             let _ = out.flush();
-            serve_launch(launch_listener, tx, &rx, out);
+            let media = image.map(|i| (unlink_proto::media::media_key(&p.streaming_secret.0), i));
+            serve_launch(launch_listener, tx, &rx, media, out);
             // Held open until the launch session ends: the headset closes its side as soon as ours
             // does, and then no longer offers Launch.
             for s in &held {
@@ -203,6 +219,7 @@ fn serve_launch(
     listener: TcpListener,
     tx: mpsc::Sender<NetEvent>,
     rx: &mpsc::Receiver<NetEvent>,
+    media: Option<(SliceKey, Image)>,
     out: &mut impl Write,
 ) {
     use crate::control_session::{Failure, Notice, Stage, Timeouts};
@@ -213,6 +230,12 @@ fn serve_launch(
         match n {
             Notice::Reached(s) => {
                 let _ = writeln!(o, "Launch: {}.", s.describe());
+            }
+            Notice::ClockSynced => {
+                let _ = writeln!(o, "Launch: clock synchronised.");
+            }
+            Notice::StillImageSent => {
+                let _ = writeln!(o, "Launch: test image sent.");
             }
             Notice::RuntimeIpc(r) => {
                 let _ = writeln!(o, "Launch: runtime IPC {r:?}.");
@@ -240,6 +263,7 @@ fn serve_launch(
         rx,
         10_000,
         Timeouts::default(),
+        media,
         &mut on_notice,
         &mut on_topics,
     ) {

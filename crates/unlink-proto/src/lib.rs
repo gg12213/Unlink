@@ -16,6 +16,7 @@ pub mod control;
 pub mod error;
 pub mod launch;
 pub mod mdns;
+pub mod media;
 pub mod pairing;
 pub mod pairing_code;
 pub mod ripc;

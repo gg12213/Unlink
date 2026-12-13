@@ -51,6 +51,10 @@ pub enum Command {
         /// Port for the launch connection the headset opens after pairing (default 52161).
         #[arg(long, default_value_t = 52161)]
         launch_port: u16,
+        /// After launch, show this HEVC still image (an Annex B `.hevc` file with parameter sets and
+        /// an IDR picture) on the headset. Diagnostic; no video encoder is involved.
+        #[arg(long)]
+        test_image: Option<std::path::PathBuf>,
     },
     /// Show the paired headset and the current connection stage.
     Status,

@@ -5,7 +5,7 @@
 //! write on the *server* socket. It performs the built-in handshake
 //! `Invite -> OK -> InviteAck -> CodeGeneration -> CodeGenerationAck -> Pairing -> PairingAck ->
 //! Echo` (note 11 section 19), then counts the topic frames that follow (section 35). It owns
-//! no sockets or clock: callers pass `now_ms`.
+//! no sockets or clock: callers pass `now`, nanoseconds on any monotonic clock.
 //!
 //! Status: the handshake follows the prototype and captured layouts; it is verified against a
 //! simulated headset only. Topic traffic is counted, not interpreted; no reply to RUNTIMEIPC,
@@ -13,13 +13,22 @@
 
 use std::collections::BTreeMap;
 
+const NS_PER_MS: u64 = 1_000_000;
+/// Delay between the RUNTIMEIPC confirmation and the still image (the prototype waited 2 s).
+const VIDEO_DELAY_NS: u64 = 2_000_000_000;
+/// How long an unanswered clock probe blocks the next one.
+const PROBE_TIMEOUT_NS: i64 = 1_000_000_000;
+const MAX_CLOCK_SAMPLES: usize = 32;
+
 use unlink_proto::builtin::{self, Builtin};
 use unlink_proto::control::MessageType;
 use unlink_proto::launch::{
     EchoBody, build_stream_code_generation, build_stream_ok, read_invite_session,
 };
+use unlink_proto::media::{self, FrameInfo, Image};
 use unlink_proto::pairing::build_pairing;
 use unlink_proto::ripc::{self, Capabilities, KIND_CONFIRM, KIND_PC_OFFER, StartupReceiver};
+use unlink_proto::slice::SliceKey;
 use unlink_proto::transport::FrameDecoder;
 
 /// Where the handshake stands.
@@ -102,6 +111,10 @@ pub enum RuntimeIpc {
 pub enum Notice {
     Reached(Stage),
     RuntimeIpc(RuntimeIpc),
+    /// The first Echo reply was measured; the clock offset is known.
+    ClockSynced,
+    /// The still image was written to the headset.
+    StillImageSent,
     Failed(Failure),
 }
 
@@ -145,13 +158,19 @@ pub struct ControlSession {
     ripc_started: bool,
     ripc_confirmed: bool,
     ripc_seq: u32,
+    /// `(round trip, offset)` per accepted Echo reply, newest last; offset is headset clock minus ours.
+    clock_samples: Vec<(i64, i64)>,
+    pending_echo: Option<(u32, i64)>,
+    media: Option<(SliceKey, Image)>,
+    video_due: Option<u64>,
+    video_sent: bool,
 }
 
 impl ControlSession {
-    pub fn new(timeouts: Timeouts, now_ms: u64) -> Self {
+    pub fn new(timeouts: Timeouts, now: u64) -> Self {
         Self {
             stage: Stage::AwaitInvite,
-            deadline: Some(now_ms.saturating_add(timeouts.invite_ms)),
+            deadline: Some(now.saturating_add(timeouts.invite_ms * NS_PER_MS)),
             timeouts,
             decoder: FrameDecoder::new(),
             next_seq: 0,
@@ -170,7 +189,23 @@ impl ControlSession {
             ripc_started: false,
             ripc_confirmed: false,
             ripc_seq: 0,
+            clock_samples: Vec::new(),
+            pending_echo: None,
+            media: None,
+            video_due: None,
+            video_sent: false,
         }
+    }
+
+    /// Send one still image on the video topic shortly after the RUNTIMEIPC exchange completes.
+    pub fn with_still_image(mut self, key: SliceKey, image: Image) -> Self {
+        self.media = Some((key, image));
+        self
+    }
+
+    /// Headset clock minus ours (ns), from the lowest-latency Echo sample so far.
+    pub fn clock_offset(&self) -> Option<i64> {
+        self.clock_samples.iter().min_by_key(|s| s.0).map(|s| s.1)
     }
 
     /// Set the endpoint identity announced to the headset (random per run; never logged).
@@ -193,7 +228,8 @@ impl ControlSession {
     }
 
     pub fn next_deadline(&self) -> Option<u64> {
-        self.deadline
+        let video = self.video_due.filter(|_| !self.video_sent);
+        [self.deadline, video].into_iter().flatten().min()
     }
 
     /// Frames seen on topic channels (not the built-in channel), by `(class, channel)`.
@@ -201,7 +237,7 @@ impl ControlSession {
         &self.topics
     }
 
-    pub fn on_bytes(&mut self, now_ms: u64, bytes: &[u8]) -> Output {
+    pub fn on_bytes(&mut self, now: u64, bytes: &[u8]) -> Output {
         let mut out = Output::default();
         if self.is_finished() {
             return out;
@@ -221,13 +257,13 @@ impl ControlSession {
                         self.peer_caps = Some(caps);
                         out.notices
                             .push(Notice::RuntimeIpc(RuntimeIpc::HeadsetOfferReceived));
-                        self.finish_ripc(&mut out);
+                        self.finish_ripc(now, &mut out);
                     }
                 }
                 continue;
             }
             match Builtin::parse(&frame) {
-                Ok(m) => self.on_builtin(now_ms, m, &mut out),
+                Ok(m) => self.on_builtin(now, m, &mut out),
                 Err(e) => self.fail(
                     Failure::Malformed {
                         stage: self.stage,
@@ -237,18 +273,21 @@ impl ControlSession {
                 ),
             }
         }
+        self.try_send_still(now, &mut out);
         out
     }
 
-    pub fn tick(&mut self, now_ms: u64) -> Output {
+    pub fn tick(&mut self, now: u64) -> Output {
         let mut out = Output::default();
-        if !self.is_finished() && self.deadline.is_some_and(|d| now_ms >= d) {
+        if !self.is_finished() && self.deadline.is_some_and(|d| now >= d) {
             self.fail(Failure::Timeout(self.stage), &mut out);
+        } else {
+            self.try_send_still(now, &mut out);
         }
         out
     }
 
-    pub fn peer_closed(&mut self, _now_ms: u64) -> Output {
+    pub fn peer_closed(&mut self, _now: u64) -> Output {
         let mut out = Output::default();
         if !self.is_finished() {
             self.fail(Failure::PeerClosed(self.stage), &mut out);
@@ -262,10 +301,10 @@ impl ControlSession {
         self.failure = Some(f);
     }
 
-    fn advance(&mut self, now_ms: u64, to: Stage, out: &mut Output) {
+    fn advance(&mut self, now: u64, to: Stage, out: &mut Output) {
         self.stage = to;
-        self.deadline =
-            (to != Stage::Established).then(|| now_ms.saturating_add(self.timeouts.step_ms));
+        self.deadline = (to != Stage::Established)
+            .then(|| now.saturating_add(self.timeouts.step_ms * NS_PER_MS));
         out.notices.push(Notice::Reached(to));
     }
 
@@ -293,7 +332,7 @@ impl ControlSession {
         self.send(t, body, builtin::DEFAULT_FLAGS, 1, out);
     }
 
-    fn on_builtin(&mut self, now_ms: u64, m: Builtin, out: &mut Output) {
+    fn on_builtin(&mut self, now: u64, m: Builtin, out: &mut Output) {
         let stage = self.stage;
         match (stage, m.message_type) {
             (_, MessageType::InviteError) => self.fail(Failure::HeadsetRejected(stage), out),
@@ -302,7 +341,7 @@ impl ControlSession {
                 Ok(s) => {
                     self.session = s;
                     self.send_plain(MessageType::InviteOk, build_stream_ok(), out);
-                    self.advance(now_ms, Stage::AwaitInviteAck, out);
+                    self.advance(now, Stage::AwaitInviteAck, out);
                 }
                 Err(e) => self.fail(
                     Failure::Malformed {
@@ -319,36 +358,44 @@ impl ControlSession {
                     build_stream_code_generation(t, id),
                     out,
                 );
-                self.advance(now_ms, Stage::AwaitCodeGenerationAck, out);
+                self.advance(now, Stage::AwaitCodeGenerationAck, out);
             }
             (Stage::AwaitCodeGenerationAck, MessageType::CodeGenerationAck) => {
                 let (t, id) = self.session;
                 // The launch Pairing carries no port: the headset is already connected.
                 self.send_plain(MessageType::Pairing, build_pairing(t, id, 0), out);
-                self.advance(now_ms, Stage::AwaitPairingAck, out);
+                self.advance(now, Stage::AwaitPairingAck, out);
             }
             // PairingAck is message nibble 0.
             (Stage::AwaitPairingAck, MessageType::Other(0)) => {
-                self.send_echo_request(now_ms, out);
-                self.advance(now_ms, Stage::AwaitEcho, out);
+                self.send_echo_request(now, out);
+                self.advance(now, Stage::AwaitEcho, out);
             }
             (Stage::AwaitEcho | Stage::Established, MessageType::Echo) => {
-                if m.flags & 0x10 == 0 {
-                    // A request: answer it. (A headset's first request may have no body.)
-                    if let Some(req) = EchoBody::parse(&m.body) {
-                        let now_ns = (now_ms as i64).saturating_mul(1_000_000);
+                // An empty body (the headset's first message) is neither answered nor measured.
+                if let Some(body) = EchoBody::parse(&m.body) {
+                    let now_ns = now as i64;
+                    if m.flags & 0x10 != 0 {
+                        self.on_echo_reply(now_ns, m.id, body, out);
+                    } else {
                         let reply = EchoBody {
-                            request_timestamp: req.sent_at,
+                            request_timestamp: body.sent_at,
                             received_at: now_ns,
                             sent_at: now_ns,
-                            clock_offset: 0,
+                            clock_offset: self.clock_offset().unwrap_or(0),
                         };
                         self.send(MessageType::Echo, reply.encode(), 0x10, m.id, out);
+                        let stale = self
+                            .pending_echo
+                            .is_none_or(|(_, at)| now_ns - at >= PROBE_TIMEOUT_NS);
+                        if stale {
+                            self.send_echo_request(now, out);
+                        }
                     }
                 }
                 if stage == Stage::AwaitEcho {
-                    self.advance(now_ms, Stage::Established, out);
-                    self.start_topics(out);
+                    self.advance(now, Stage::Established, out);
+                    self.start_topics(now, out);
                 }
             }
             (_, got) => self.fail(Failure::Unexpected { got, stage }, out),
@@ -356,14 +403,14 @@ impl ControlSession {
     }
 
     /// Begin the topics once the handshake is done: audio control and our RUNTIMEIPC offer.
-    fn start_topics(&mut self, out: &mut Output) {
+    fn start_topics(&mut self, now: u64, out: &mut Output) {
         for f in ripc::audio_control_startup() {
             out.to_peer.extend(f.encode());
         }
         self.send_ripc(KIND_PC_OFFER, self.local_caps.clone(), out);
         self.ripc_started = true;
         out.notices.push(Notice::RuntimeIpc(RuntimeIpc::OfferSent));
-        self.finish_ripc(out);
+        self.finish_ripc(now, out);
     }
 
     fn send_ripc(&mut self, kind: u16, caps: Capabilities, out: &mut Output) {
@@ -376,7 +423,7 @@ impl ControlSession {
     }
 
     /// Confirm once both our offer is out and the headset's has arrived.
-    fn finish_ripc(&mut self, out: &mut Output) {
+    fn finish_ripc(&mut self, now: u64, out: &mut Output) {
         let (true, false, Some(peer)) = (
             self.ripc_started,
             self.ripc_confirmed,
@@ -386,13 +433,81 @@ impl ControlSession {
         };
         let ids = ripc::negotiate(&self.local_caps, peer);
         self.ripc_confirmed = true;
+        self.video_due = self
+            .media
+            .is_some()
+            .then(|| now.saturating_add(VIDEO_DELAY_NS));
         self.send_ripc(KIND_CONFIRM, Capabilities::ids_only(ids), out);
         out.notices
             .push(Notice::RuntimeIpc(RuntimeIpc::ConfirmSent));
     }
 
-    fn send_echo_request(&mut self, now_ms: u64, out: &mut Output) {
-        let now_ns = (now_ms as i64).saturating_mul(1_000_000);
+    fn on_echo_reply(&mut self, now_ns: i64, id: u32, body: EchoBody, out: &mut Output) {
+        let EchoBody {
+            request_timestamp: origin,
+            received_at: peer_received,
+            sent_at: peer_sent,
+            ..
+        } = body;
+        let round_trip = (now_ns - origin) - (peer_sent - peer_received);
+        if self.pending_echo != Some((id, origin))
+            || !(0 < peer_received && peer_received <= peer_sent)
+            || round_trip <= 0
+        {
+            return;
+        }
+        let delta = (peer_received - origin) + (peer_sent - now_ns);
+        self.clock_samples.push((round_trip, delta / 2));
+        if self.clock_samples.len() > MAX_CLOCK_SAMPLES {
+            self.clock_samples.remove(0);
+        }
+        if self.clock_samples.len() == 1 {
+            out.notices.push(Notice::ClockSynced);
+        }
+        self.pending_echo = None;
+    }
+
+    /// Send the still image once, when it is due and the clock offset is known.
+    fn try_send_still(&mut self, now: u64, out: &mut Output) {
+        let due = self.video_due.is_some_and(|d| now >= d);
+        let (Some(offset), true, false, Some((key, image))) = (
+            self.clock_offset(),
+            due,
+            self.video_sent,
+            self.media.as_ref(),
+        ) else {
+            return;
+        };
+        let info = FrameInfo {
+            frame_index: 1,
+            mesh_id: 0,
+            timestamp_ns: (now as i64).saturating_add(offset),
+            fov_tangents: FrameInfo::UNIT_FOV,
+        };
+        let sealed = media::frame_chunks(&info, image).and_then(|c| media::seal_chunks(0, &c, key));
+        match sealed {
+            Ok((frames, _next)) => {
+                self.video_sent = true;
+                for f in frames {
+                    out.to_peer.extend(f.encode());
+                }
+                out.notices.push(Notice::StillImageSent);
+            }
+            Err(e) => {
+                let stage = self.stage;
+                self.fail(
+                    Failure::Malformed {
+                        stage,
+                        detail: e.to_string(),
+                    },
+                    out,
+                );
+            }
+        }
+    }
+
+    fn send_echo_request(&mut self, now: u64, out: &mut Output) {
+        let now_ns = now as i64;
         let body = EchoBody {
             request_timestamp: now_ns,
             received_at: 0,
@@ -401,6 +516,7 @@ impl ControlSession {
         };
         let id = self.echo_id;
         self.echo_id += 1;
+        self.pending_echo = Some((id, now_ns));
         self.send(MessageType::Echo, body.encode(), 0, id, out);
     }
 }
@@ -408,7 +524,10 @@ impl ControlSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MS: u64 = 1_000_000;
     use unlink_proto::capnp::Builder;
+    use unlink_proto::media;
     use unlink_proto::transport::Frame;
 
     fn quest(seq: u32, t: MessageType, body: Vec<u8>) -> Vec<u8> {
@@ -442,7 +561,7 @@ mod tests {
             ),
             (3, MessageType::Other(0), Builder::new(2, 0).finish()),
         ] {
-            sent.extend(frames(&s.on_bytes(10, &quest(seq, t, body)).to_peer));
+            sent.extend(frames(&s.on_bytes(10 * MS, &quest(seq, t, body)).to_peer));
         }
         sent
     }
@@ -479,7 +598,7 @@ mod tests {
         );
         assert_eq!(s.stage(), Stage::AwaitEcho);
         // The first Echo from the headset (a request, even an empty one) completes the handshake.
-        let out = s.on_bytes(20, &quest(4, MessageType::Echo, vec![]));
+        let out = s.on_bytes(20 * MS, &quest(4, MessageType::Echo, vec![]));
         assert_eq!(
             out.notices,
             [
@@ -518,7 +637,7 @@ mod tests {
     fn topics_start_when_established_and_confirm_after_the_headset_offer() {
         let mut s = ControlSession::new(Timeouts::default(), 0).with_runtime_identity(5, 6);
         handshake(&mut s);
-        let started = s.on_bytes(20, &quest(4, MessageType::Echo, vec![]));
+        let started = s.on_bytes(20 * MS, &quest(4, MessageType::Echo, vec![]));
         assert!(
             started
                 .notices
@@ -528,7 +647,7 @@ mod tests {
         let tags: Vec<_> = sent.iter().map(|f| f.header.channel).collect();
         assert_eq!(tags, [0x1a, 0x1a, 0x1f, 0x1f, 0x1f, 0x1f]);
         assert_eq!(sent[5].header.class, 0x18, "capabilities body");
-        let out = s.on_bytes(30, &headset_offer(0));
+        let out = s.on_bytes(30 * MS, &headset_offer(0));
         assert_eq!(
             out.notices,
             [
@@ -545,7 +664,7 @@ mod tests {
         let kind = u16::from_le_bytes(confirm[2].payload[10..12].try_into().unwrap());
         assert_eq!(kind, ripc::KIND_CONFIRM);
         // Only once.
-        assert!(s.on_bytes(40, &headset_offer(0)).to_peer.is_empty());
+        assert!(s.on_bytes(40 * MS, &headset_offer(0)).to_peer.is_empty());
     }
 
     #[test]
@@ -554,7 +673,7 @@ mod tests {
         handshake(&mut s);
         let mut wire = quest(4, MessageType::Echo, vec![]);
         wire.extend(headset_offer(0));
-        let out = s.on_bytes(20, &wire);
+        let out = s.on_bytes(20 * MS, &wire);
         assert_eq!(
             out.notices.last(),
             Some(&Notice::RuntimeIpc(RuntimeIpc::ConfirmSent))
@@ -565,11 +684,11 @@ mod tests {
     fn runtime_ipc_frames_are_still_counted_and_never_panic_on_junk() {
         let mut s = ControlSession::new(Timeouts::default(), 0);
         handshake(&mut s);
-        s.on_bytes(20, &quest(4, MessageType::Echo, vec![]));
+        s.on_bytes(20 * MS, &quest(4, MessageType::Echo, vec![]));
         let junk = Frame::new(0x18, ripc::RUNTIMEIPC, vec![0xff; 8])
             .unwrap()
             .encode();
-        assert!(s.on_bytes(30, &junk).to_peer.is_empty());
+        assert!(s.on_bytes(30 * MS, &junk).to_peer.is_empty());
         assert_eq!(s.topic_counts().get(&(0x18, 0x1f)), Some(&1));
         assert!(!s.is_finished());
     }
@@ -591,7 +710,7 @@ mod tests {
             id: 9,
             body: req.encode(),
         };
-        let out = s.on_bytes(50, &m.encode().unwrap());
+        let out = s.on_bytes(50 * MS, &m.encode().unwrap());
         let reply = &frames(&out.to_peer)[0];
         assert_eq!((reply.flags & 0x10, reply.id, reply.seq), (0x10, 9, 4));
         let body = EchoBody::parse(&reply.body).unwrap();
@@ -601,7 +720,7 @@ mod tests {
         );
         let as_reply = Builtin { flags: 0x10, ..m };
         assert!(
-            s.on_bytes(60, &as_reply.encode().unwrap())
+            s.on_bytes(60 * MS, &as_reply.encode().unwrap())
                 .to_peer
                 .is_empty()
         );
@@ -611,12 +730,12 @@ mod tests {
     fn topic_frames_are_counted_not_interpreted() {
         let mut s = ControlSession::new(Timeouts::default(), 0);
         handshake(&mut s);
-        s.on_bytes(20, &quest(4, MessageType::Echo, vec![]));
+        s.on_bytes(20 * MS, &quest(4, MessageType::Echo, vec![]));
         let mut bytes = Vec::new();
         for (class, tag) in [(0x10, 0x1a), (0x10, 0x1a), (0x18, 0x22)] {
             bytes.extend(Frame::new(class, tag, vec![0; 8]).unwrap().encode());
         }
-        let out = s.on_bytes(30, &bytes);
+        let out = s.on_bytes(30 * MS, &bytes);
         assert_eq!(out, Output::default());
         assert_eq!(s.topic_counts().get(&(0x10, 0x1a)), Some(&2));
         assert_eq!(s.topic_counts().get(&(0x18, 0x22)), Some(&1));
@@ -631,11 +750,11 @@ mod tests {
             quest(1, MessageType::InviteAck, Builder::new(2, 2).finish()),
         ]
         .concat();
-        let a = whole.on_bytes(1, &wire);
+        let a = whole.on_bytes(MS, &wire);
         let mut split = ControlSession::new(Timeouts::default(), 0);
         let mut b = Output::default();
         for byte in &wire {
-            let o = split.on_bytes(1, std::slice::from_ref(byte));
+            let o = split.on_bytes(MS, std::slice::from_ref(byte));
             b.to_peer.extend(o.to_peer);
             b.notices.extend(o.notices);
         }
@@ -646,20 +765,20 @@ mod tests {
     fn every_stage_times_out() {
         let t = Timeouts::default();
         let mut s = ControlSession::new(t, 0);
-        assert_eq!(s.next_deadline(), Some(t.invite_ms));
-        assert!(s.tick(t.invite_ms - 1).notices.is_empty());
+        assert_eq!(s.next_deadline(), Some(t.invite_ms * MS));
+        assert!(s.tick(t.invite_ms * MS - 1).notices.is_empty());
         assert_eq!(
-            s.tick(t.invite_ms).notices,
+            s.tick(t.invite_ms * MS).notices,
             [Notice::Failed(Failure::Timeout(Stage::AwaitInvite))]
         );
         let mut s = ControlSession::new(t, 0);
-        s.on_bytes(5, &quest(0, MessageType::Invite, invite_body(3, 1)));
-        assert_eq!(s.next_deadline(), Some(5 + t.step_ms));
-        s.tick(5 + t.step_ms);
+        s.on_bytes(5 * MS, &quest(0, MessageType::Invite, invite_body(3, 1)));
+        assert_eq!(s.next_deadline(), Some(5 * MS + t.step_ms * MS));
+        s.tick(5 * MS + t.step_ms * MS);
         assert_eq!(s.failure(), Some(&Failure::Timeout(Stage::AwaitInviteAck)));
         // Terminal: nothing revives it.
         assert_eq!(
-            s.on_bytes(6, &quest(1, MessageType::InviteAck, vec![])),
+            s.on_bytes(6 * MS, &quest(1, MessageType::InviteAck, vec![])),
             Output::default()
         );
     }
@@ -667,7 +786,7 @@ mod tests {
     #[test]
     fn errors_bye_close_and_disorder_are_reported_with_the_stage() {
         let mut s = ControlSession::new(Timeouts::default(), 0);
-        s.on_bytes(1, &quest(0, MessageType::InviteError, vec![]));
+        s.on_bytes(MS, &quest(0, MessageType::InviteError, vec![]));
         assert_eq!(
             s.failure(),
             Some(&Failure::HeadsetRejected(Stage::AwaitInvite))
@@ -675,11 +794,11 @@ mod tests {
 
         let mut s = ControlSession::new(Timeouts::default(), 0);
         handshake(&mut s);
-        s.on_bytes(2, &quest(9, MessageType::Bye, vec![]));
+        s.on_bytes(2 * MS, &quest(9, MessageType::Bye, vec![]));
         assert_eq!(s.failure(), Some(&Failure::HeadsetClosed(Stage::AwaitEcho)));
 
         let mut s = ControlSession::new(Timeouts::default(), 0);
-        s.on_bytes(1, &quest(0, MessageType::Pairing, vec![]));
+        s.on_bytes(MS, &quest(0, MessageType::Pairing, vec![]));
         assert_eq!(
             s.failure(),
             Some(&Failure::Unexpected {
@@ -702,7 +821,7 @@ mod tests {
         ));
 
         let mut s = ControlSession::new(Timeouts::default(), 0);
-        s.peer_closed(1);
+        s.peer_closed(MS);
         assert_eq!(s.failure(), Some(&Failure::PeerClosed(Stage::AwaitInvite)));
         assert!(s.failure().unwrap().guidance().contains("disconnected"));
     }
@@ -719,5 +838,136 @@ mod tests {
                 .encode(),
         );
         assert!(matches!(s.failure(), Some(Failure::Malformed { .. })));
+    }
+    fn echo_reply(id: u32, origin: i64, received: i64, sent: i64) -> Vec<u8> {
+        let body = EchoBody {
+            request_timestamp: origin,
+            received_at: received,
+            sent_at: sent,
+            clock_offset: 0,
+        };
+        Builtin {
+            seq: 9,
+            message_type: MessageType::Echo,
+            flags: 0x10,
+            id,
+            body: body.encode(),
+        }
+        .encode()
+        .unwrap()
+    }
+
+    fn probe_origin(sent: &[Builtin]) -> i64 {
+        EchoBody::parse(&sent[3].body).unwrap().request_timestamp
+    }
+
+    fn tiny_image() -> Image {
+        let nal = |k: u8, n: usize| [&[0u8, 0, 0, 1][..], &[k << 1, 1], &vec![0x42; n]].concat();
+        media::split_annex_b(&[nal(32, 2), nal(33, 3), nal(34, 2), nal(19, 9)].concat()).unwrap()
+    }
+
+    #[test]
+    fn echo_replies_give_a_clock_offset_from_the_fastest_sample() {
+        let mut s = ControlSession::new(Timeouts::default(), 0);
+        let sent = handshake(&mut s);
+        let origin = probe_origin(&sent);
+        assert_eq!(origin, 10 * MS as i64);
+        assert_eq!(s.clock_offset(), None);
+        // Headset clock runs 1000 ms ahead; symmetric 10 ms round trip.
+        let ahead = 1000 * MS as i64;
+        let out = s.on_bytes(
+            20 * MS,
+            &echo_reply(
+                1,
+                origin,
+                origin + 5 * MS as i64 + ahead,
+                origin + 5 * MS as i64 + ahead,
+            ),
+        );
+        assert!(out.notices.contains(&Notice::ClockSynced));
+        assert_eq!(s.clock_offset(), Some(ahead));
+        // A reply for a different request, or with an impossible round trip, is ignored.
+        s.on_bytes(30 * MS, &echo_reply(7, origin, 1, 2));
+        s.on_bytes(30 * MS, &echo_reply(1, origin, 5, 4));
+        assert_eq!(s.clock_offset(), Some(ahead));
+    }
+
+    #[test]
+    fn the_still_image_is_sent_once_when_due_and_decrypts_with_the_media_key() {
+        let secret = [7u8; 64];
+        let mut s = ControlSession::new(Timeouts::default(), 0)
+            .with_still_image(media::media_key(&secret), tiny_image());
+        let sent = handshake(&mut s);
+        let origin = probe_origin(&sent);
+        s.on_bytes(20 * MS, &quest(4, MessageType::Echo, vec![]));
+        s.on_bytes(30 * MS, &headset_offer(0));
+        assert_eq!(
+            s.next_deadline(),
+            Some(2030 * MS),
+            "two seconds after the confirmation"
+        );
+        assert!(
+            s.tick(2030 * MS).to_peer.is_empty(),
+            "due, but the clock offset is unknown"
+        );
+        let ahead = 500 * MS as i64;
+        let theirs = origin + 5 * MS as i64 + ahead;
+        let out = s.on_bytes(2040 * MS, &echo_reply(1, origin, theirs, theirs));
+        assert!(
+            out.notices.contains(&Notice::StillImageSent),
+            "sent as soon as the clock is known"
+        );
+        let offset = s.clock_offset().unwrap();
+        let sent = topic_frames(&out.to_peer);
+        assert!(s.tick(3000 * MS).to_peer.is_empty(), "only once");
+        assert_eq!(s.next_deadline(), None);
+        assert_eq!(sent.len(), 4);
+        let key = media::media_key(&secret);
+        let plain: Vec<Vec<u8>> = sent
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                assert_eq!(f.header.channel, unlink_proto::slice::CHANNEL);
+                let slice = unlink_proto::slice::EncryptedSlice::from_frame(f).unwrap();
+                assert_eq!(slice.topic_sequence, i as u32);
+                slice.open(&key).unwrap()
+            })
+            .collect();
+        assert_eq!(plain[1].len(), media::METADATA_LEN);
+        let stamp = i64::from_le_bytes(plain[1][48..56].try_into().unwrap());
+        assert_eq!(
+            stamp,
+            2040 * MS as i64 + offset,
+            "PC time plus the measured offset"
+        );
+        assert_eq!(plain[3][..4], [0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn a_due_image_waits_for_the_clock_and_is_sent_by_tick_when_the_clock_is_ready() {
+        let secret = [7u8; 64];
+        let mut s = ControlSession::new(Timeouts::default(), 0)
+            .with_still_image(media::media_key(&secret), tiny_image());
+        let sent = handshake(&mut s);
+        let origin = probe_origin(&sent);
+        s.on_bytes(20 * MS, &quest(4, MessageType::Echo, vec![]));
+        let theirs = origin + 5 * MS as i64;
+        s.on_bytes(25 * MS, &echo_reply(1, origin, theirs, theirs));
+        s.on_bytes(30 * MS, &headset_offer(0));
+        assert!(
+            s.tick(2029 * MS).to_peer.is_empty(),
+            "not due before two seconds"
+        );
+        assert!(s.tick(2030 * MS).notices.contains(&Notice::StillImageSent));
+    }
+
+    #[test]
+    fn without_a_configured_image_nothing_is_ever_sent() {
+        let mut s = ControlSession::new(Timeouts::default(), 0);
+        handshake(&mut s);
+        s.on_bytes(20 * MS, &quest(4, MessageType::Echo, vec![]));
+        s.on_bytes(30 * MS, &headset_offer(0));
+        assert_eq!(s.next_deadline(), None);
+        assert!(s.tick(10_000 * MS).to_peer.is_empty());
     }
 }

@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 use crate::control_session::{ControlSession, Failure, Notice, Output, Timeouts};
 use crate::correlator::{Correlator, Verdict};
 use crate::listener::{Conn, NetEvent, close, spawn_acceptor, spawn_reader};
+use unlink_proto::media::Image;
+use unlink_proto::slice::SliceKey;
 
 /// First byte of the headset's raw client socket: the built-in frame class.
 const RAW_FIRST_BYTE: u8 = 0x10;
@@ -26,6 +28,7 @@ const LAUNCH_ID_BASE: u64 = 1 << 32;
 
 /// Frames seen on topic channels, keyed by `(class, channel)`.
 pub type TopicCounts = BTreeMap<(u8, u8), u64>;
+const NS_PER_MS: u64 = 1_000_000;
 const MAX_POLL: Duration = Duration::from_millis(250);
 const SUMMARY_EVERY_MS: u64 = 5_000;
 
@@ -44,19 +47,22 @@ struct Active {
 
 /// Serve launch connections on `listener` until the session ends or `Cancel` arrives.
 /// `on_topics` receives the topic-frame counts at most every five seconds, when they change.
+#[allow(clippy::too_many_arguments)]
 pub fn run_launch(
     listener: TcpListener,
     tx: Sender<NetEvent>,
     rx: &Receiver<NetEvent>,
     correlator_timeout_ms: u64,
     timeouts: Timeouts,
+    mut media: Option<(SliceKey, Image)>,
     on_notice: &mut dyn FnMut(&Notice),
     on_topics: &mut dyn FnMut(&TopicCounts),
 ) -> io::Result<LaunchOutcome> {
     let stop = Arc::new(AtomicBool::new(false));
     let acceptor = spawn_acceptor(listener, tx.clone(), Arc::clone(&stop))?;
     let start = Instant::now();
-    let now = || start.elapsed().as_millis() as u64;
+    let now_ns = || start.elapsed().as_nanos() as u64;
+    let now = || now_ns() / NS_PER_MS;
     let mut conns: HashMap<u64, Conn> = HashMap::new();
     let mut correlator = Correlator::expecting(correlator_timeout_ms, RAW_FIRST_BYTE);
     let mut active: Option<Active> = None;
@@ -67,7 +73,10 @@ pub fn run_launch(
     while outcome.is_none() {
         let wait = [
             correlator.next_expiry(),
-            active.as_ref().and_then(|a| a.session.next_deadline()),
+            active
+                .as_ref()
+                .and_then(|a| a.session.next_deadline())
+                .map(|ns| ns / NS_PER_MS),
         ]
         .into_iter()
         .flatten()
@@ -80,7 +89,8 @@ pub fn run_launch(
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => Some(NetEvent::Cancel),
         };
-        let t = now();
+        let t_ns = now_ns();
+        let t = t_ns / NS_PER_MS;
         let mut out: Option<Output> = None;
 
         match event {
@@ -89,7 +99,7 @@ pub fn run_launch(
                     close(&mut conns, id);
                 }
                 if let Some(a) = &mut active {
-                    out = Some(a.session.tick(t));
+                    out = Some(a.session.tick(t_ns));
                 }
             }
             Some(NetEvent::Accepted(stream, addr)) => {
@@ -109,13 +119,13 @@ pub fn run_launch(
                         },
                     );
                     let v = correlator.accepted(id, addr.ip(), t);
-                    out = start_session(v, &mut conns, &mut active, timeouts, t);
+                    out = start_session(v, &mut conns, &mut active, timeouts, media.take(), t_ns);
                 }
             }
             Some(NetEvent::Data(id, bytes)) => {
                 tracing::debug!(socket = id, len = bytes.len(), "launch bytes received");
                 if active.as_ref().is_some_and(|a| a.client == id) {
-                    out = active.as_mut().map(|a| a.session.on_bytes(t, &bytes));
+                    out = active.as_mut().map(|a| a.session.on_bytes(t_ns, &bytes));
                 } else if let Some(c) = conns.get_mut(&id) {
                     if !c.seen_first {
                         c.seen_first = true;
@@ -124,7 +134,14 @@ pub fn run_launch(
                         if v == Verdict::Reject {
                             close(&mut conns, id);
                         } else {
-                            out = start_session(v, &mut conns, &mut active, timeouts, t);
+                            out = start_session(
+                                v,
+                                &mut conns,
+                                &mut active,
+                                timeouts,
+                                media.take(),
+                                t_ns,
+                            );
                         }
                     } else if c.pending.len() < 64 * 1024 {
                         c.pending.extend_from_slice(&bytes);
@@ -136,7 +153,7 @@ pub fn run_launch(
                 correlator.closed(id);
                 if let Some(a) = &mut active {
                     if id == a.client || id == a.server {
-                        out = Some(a.session.peer_closed(t));
+                        out = Some(a.session.peer_closed(t_ns));
                     }
                 }
                 conns.remove(&id);
@@ -156,7 +173,7 @@ pub fn run_launch(
                     "wrote to launch server socket"
                 );
                 if !matches!(write, Some(Ok(()))) && !a.session.is_finished() {
-                    out.notices.extend(a.session.peer_closed(t).notices);
+                    out.notices.extend(a.session.peer_closed(t_ns).notices);
                 }
             }
             for n in &out.notices {
@@ -191,7 +208,8 @@ fn start_session(
     conns: &mut HashMap<u64, Conn>,
     active: &mut Option<Active>,
     timeouts: Timeouts,
-    now_ms: u64,
+    media: Option<(SliceKey, Image)>,
+    now_ns: u64,
 ) -> Option<Output> {
     let Verdict::Paired { client, server } = verdict else {
         return None;
@@ -202,12 +220,15 @@ fn start_session(
     getrandom::fill(&mut id).expect("system randomness");
     let system_id = u64::from_le_bytes(id).max(1);
     let mut session =
-        ControlSession::new(timeouts, now_ms).with_runtime_identity(system_id, std::process::id());
+        ControlSession::new(timeouts, now_ns).with_runtime_identity(system_id, std::process::id());
     let buffered = conns
         .get_mut(&client)
         .map(|c| std::mem::take(&mut c.pending))
         .unwrap_or_default();
-    let out = session.on_bytes(now_ms, &buffered);
+    if let Some((key, image)) = media {
+        session = session.with_still_image(key, image);
+    }
+    let out = session.on_bytes(now_ns, &buffered);
     *active = Some(Active {
         client,
         server,

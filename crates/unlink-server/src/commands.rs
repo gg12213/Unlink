@@ -41,7 +41,15 @@ fn execute(
             address,
             port,
             launch_port,
-        } => crate::pair_cmd::pair(*address, *port, *launch_port, out, err),
+            test_image,
+        } => crate::pair_cmd::pair(
+            *address,
+            *port,
+            *launch_port,
+            test_image.as_deref(),
+            out,
+            err,
+        ),
         Command::Status => status(open, out, err),
         Command::Forget => forget(open, out, err),
         Command::Advertise {

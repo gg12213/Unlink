@@ -77,6 +77,7 @@ fn simulated_headset_completes_the_launch_handshake_and_leaves() {
             &rx,
             5_000,
             Timeouts::default(),
+            None,
             &mut |n: &Notice| notices.push(n.clone()),
             &mut |_| {},
         )
@@ -171,6 +172,7 @@ fn junk_connections_are_dropped_and_cancel_ends_the_listener() {
             &rx,
             5_000,
             Timeouts::default(),
+            None,
             &mut |_| {},
             &mut |_| {},
         )
@@ -204,6 +206,7 @@ fn a_silent_headset_times_out_per_stage() {
                 invite_ms: 5_000,
                 step_ms: 300,
             },
+            None,
             &mut |_| {},
             &mut |_| {},
         )
