@@ -40,23 +40,23 @@ flowchart LR
 
 There are two code bases. The **Rust server** (`crates/`, a command-line program) is the production path. The Python prototype that proved the protocol is not in this repository.
 
-On one Quest 3 and a Windows PC, the Rust server has paired with the headset (the code is confirmed on both sides and the trust is stored), accepted its streaming session, shown a generated test picture, tracked head and controller movement, and kept the picture fixed in space as the head moved. The prototype has also streamed a SteamVR scene at roughly 72 frames per second; the Rust path has **not** yet done that.
+On one Quest 3 and a Windows PC, the Rust server pairs with the headset, serves its streaming session, receives head and controller tracking, and streams a live SteamVR picture to it through the C++ driver; a real game (Beat Saber) has been played that way, with working controllers and the SteamVR menu. It is early: quality, latency and frame rate are still being tuned, and most things below are checked on one headset and one PC only.
 
 | Area | Current state |
 | --- | --- |
-| **Pairing** | Works on one Quest 3 on Windows; stored in the Windows credential store. Re-pairing, `forget` after a real pair, and reconnect are untested. **Linux (Arch-based):** the server starts, but pairing from the headset did not work in a first test; not investigated yet. |
-| **Session and tracking** | Launch connection, capability exchange, head and controller poses and button changes decode from real traffic. The Meta and menu buttons are not mapped yet. |
-| **Video** | A test pattern encoded with ffmpeg reaches the headset. The SteamVR driver can encode on the GPU (Windows hardware HEVC encoder, checked with a standalone probe on one NVIDIA card); this has not yet run inside SteamVR or reached a headset. Frames over about 262 KB are not supported yet. No frame rate, bitrate or latency measured. |
-| **SteamVR driver** | A C++ driver exists (headset, controllers, input, haptic forwarding, a virtual display) and builds and passes its tests in CI. It has **never been loaded by SteamVR**; display geometry and floor/boundary offsets are placeholders. |
+| **Pairing** | Works on one Quest 3 on Windows; stored in the Windows credential store. The headset does not present one stable certificate, so each launch asks you to confirm the on-screen code. **Linux (Arch-based):** the server starts, but pairing from the headset did not work in a first test; not investigated yet. |
+| **Session and tracking** | Launch connection, capability exchange, head and controller poses, buttons, thumbsticks and triggers work from real traffic. The left menu button opens the SteamVR dashboard; the right Meta button shows a performance panel in VR. |
+| **Video** | The driver copies SteamVR's picture on the GPU and encodes HEVC with the Windows hardware encoder (NVIDIA tried). Pictures are one frame each, as in the official client; the encoder raises its quality floor automatically if a picture would not fit. Frame rate, bit rate and latency are measured live in the panel, not yet benchmarked. 120 Hz, resolutions near the official 5408x2912, and AMD or Intel encoders are untested. |
+| **SteamVR driver** | A C++ driver (headset, controllers, input, haptic forwarding, virtual display, performance panel) loads in SteamVR and runs; it builds and passes its tests in CI (the workflow itself has not run on GitHub). Floor and boundary are a fixed offset, not read from the headset. Head prediction and pose handling are tunable in the driver settings. |
 | **Audio** | A test tone and a microphone level meter only. PC audio and the headset microphone are not connected. |
 | **Haptics** | Forwarded from the driver to the server; not yet sent to the headset. |
 | **Compatibility** | One Quest 3, Windows 11, one NVIDIA GPU. Everything else is unverified. |
 
 ## What's next
 
-- **First end-to-end run:** load the driver in SteamVR, connect the headset through the Rust server, and measure frame rate, bitrate and latency.
-- **Make the stream feel good:** large frames and multi-slice sending, frame pacing from the driver, accurate headset calibration, floor and boundary alignment.
-- **Make the controllers useful:** buttons, thumbsticks and haptics to the headset.
+- **Quality and feel:** resolution toward the official client's, 90 and 120 Hz, lower latency, a render-pose match that removes the remaining wobble, adaptive bit rate.
+- **Understand the official client:** what its picture metadata and size fields mean (needs more captures and study), and how it reaches its 200 Mb/s setting.
+- **Make the controllers complete:** haptics to the headset, hand tracking, floor and boundary from the headset.
 - **Make connections stick:** persistent pairing, reconnects and useful error messages; find out why Linux pairing fails.
 - **Audio:** capture PC audio and carry the headset microphone to the PC.
 - **Get ready for real use:** other GPUs and headsets, an installer or release build, a setup guide.
