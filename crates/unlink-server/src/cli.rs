@@ -38,7 +38,7 @@ impl LogLevel {
 
 #[derive(Debug, Subcommand, PartialEq, Eq)]
 pub enum Command {
-    /// List headsets discoverable on the local network.
+    /// List headsets seen on the local network (not available: headsets do not advertise).
     Devices,
     /// Pair with a headset, confirming the on-screen code.
     Pair,
@@ -48,6 +48,19 @@ pub enum Command {
     Forget,
     /// Run the server and stream to the paired headset.
     Run,
+    /// Advertise this PC to headsets over mDNS until interrupted (diagnostic).
+    /// Only advertises: nothing accepts connections yet, so a headset that selects it will fail.
+    Advertise {
+        /// This PC's IPv4 address on the headset's network.
+        #[arg(long)]
+        address: std::net::Ipv4Addr,
+        /// Port for the v2 service (the one this server will listen on).
+        #[arg(long)]
+        port: u16,
+        /// Optional port for the legacy service.
+        #[arg(long)]
+        legacy_port: Option<u16>,
+    },
     /// Developer tool: describe the transport frames in a hex string.
     /// Prints sizes and header fields only, never payload bytes.
     InspectFrames {

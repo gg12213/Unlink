@@ -7,6 +7,8 @@
 
 pub mod cli;
 pub mod commands;
+pub mod discovery;
+pub mod mdns_io;
 
 use std::process::ExitCode;
 

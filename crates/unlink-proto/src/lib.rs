@@ -13,6 +13,7 @@
 pub mod capnp;
 pub mod control;
 pub mod error;
+pub mod mdns;
 pub mod pairing;
 pub mod pairing_code;
 pub mod slice;
