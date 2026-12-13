@@ -86,6 +86,7 @@ struct Context {
     identity_key: Vec<u8>,
     video: Option<Source>,
     fps: u32,
+    tone: bool,
     show_tracking: bool,
 }
 
@@ -93,22 +94,32 @@ struct Context {
 enum Source {
     Still(Image),
     Live(LiveVideo),
+    /// Audio only.
+    Silent,
 }
 
 impl Source {
     /// This attempt's media: the key comes from this attempt's pairing secret.
-    fn media(&self, secret: &[u8; 64], fps: u32) -> Media {
+    fn media(&self, secret: &[u8; 64], fps: u32, tone: bool) -> Media {
         let key = unlink_proto::media::media_key(secret);
         match self {
             Source::Still(image) => Media {
                 key,
                 video: Video::Still(image.clone()),
                 fps: 15,
+                tone,
+            },
+            Source::Silent => Media {
+                key,
+                video: Video::None,
+                fps,
+                tone,
             },
             Source::Live(live) => Media {
                 key,
                 video: Video::Live(live.source()),
                 fps,
+                tone,
             },
         }
     }
@@ -140,6 +151,9 @@ fn load_source(opts: &SessionArgs, out: &mut impl Write) -> Result<Option<Source
             config.codec, config.bitrate_mbps, config.fps
         );
         return Ok(Some(Source::Live(live)));
+    }
+    if opts.test_tone {
+        return Ok(Some(Source::Silent));
     }
     Ok(None)
 }
@@ -228,6 +242,7 @@ fn serve_all(mode: Mode, opts: &SessionArgs, out: &mut impl Write) -> Result<u8,
         identity_key,
         video,
         fps: opts.fps,
+        tone: opts.test_tone,
         show_tracking: opts.show_tracking,
     };
     let result = match mode {
@@ -371,7 +386,7 @@ fn attempt(ctx: &Context, mode: Mode, out: &mut impl Write) -> Result<Attempt, S
             let media = ctx
                 .video
                 .as_ref()
-                .map(|v| v.media(&p.streaming_secret.0, ctx.fps));
+                .map(|v| v.media(&p.streaming_secret.0, ctx.fps, ctx.tone));
             let cancelled = serve_launch(
                 launch_listener,
                 ctx.tx.clone(),
@@ -454,6 +469,13 @@ fn serve_launch(
                     "Head: position {position_mm:?} mm, orientation {orientation_milli:?} (x y z w, thousandths)"
                 );
             }
+            Notice::ToneStarted => {
+                let _ = writeln!(o, "Launch: test tone started (440 Hz, quiet).");
+            }
+            Notice::Microphone { peak } if show_tracking => {
+                let _ = writeln!(o, "Microphone: peak {peak} of 32768");
+            }
+            Notice::Microphone { .. } => {}
             Notice::Input { .. } | Notice::Head { .. } => {}
             Notice::RuntimeIpc(r) => {
                 let _ = writeln!(o, "Launch: runtime IPC {r:?}.");

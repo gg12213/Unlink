@@ -67,7 +67,11 @@ pub struct SessionArgs {
     /// Frames per second for `--test-pattern`.
     #[arg(long, default_value_t = 30)]
     pub fps: u32,
-    /// Print head pose and controller button changes (raw bits) while streaming.
+    /// After launch, play a quiet 440 Hz test tone on the headset. Diagnostic.
+    #[arg(long)]
+    pub test_tone: bool,
+    /// Print head pose, controller button changes (raw bits) and the microphone level while
+    /// streaming.
     #[arg(long)]
     pub show_tracking: bool,
 }

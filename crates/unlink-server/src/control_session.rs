@@ -16,6 +16,10 @@ use std::collections::BTreeMap;
 const NS_PER_MS: u64 = 1_000_000;
 /// Delay between the RUNTIMEIPC confirmation and the still image (the prototype waited 2 s).
 const VIDEO_DELAY_NS: u64 = 2_000_000_000;
+const AUDIO_DELAY_NS: u64 = 1_000_000_000;
+const AUDIO_BLOCK_NS: u64 = 10_000_000;
+const TONE_HZ: f32 = 440.0;
+const TONE_AMPLITUDE: f32 = 0.05;
 /// Frame period for the repeated still image (15 frames/s, the prototype's software rate).
 const FRAME_INTERVAL_NS: u64 = 66_666_667;
 /// Frames sent before slices start naming the mesh (the prototype's bootstrap).
@@ -24,6 +28,7 @@ const BOOTSTRAP_FRAMES: u64 = 15;
 const PROBE_TIMEOUT_NS: i64 = 1_000_000_000;
 const MAX_CLOCK_SAMPLES: usize = 32;
 
+use unlink_proto::audio;
 use unlink_proto::builtin::{self, Builtin};
 use unlink_proto::control::MessageType;
 use unlink_proto::launch::{
@@ -122,6 +127,12 @@ pub enum Notice {
     StillImageSent,
     /// The rectification mesh was written; repeated frames follow.
     MeshSent,
+    /// The test tone started.
+    ToneStarted,
+    /// The loudest microphone sample in the last second (signed 16-bit scale).
+    Microphone {
+        peak: u16,
+    },
     /// A controller's press or touch bits changed (raw wire bits; most are unmapped).
     Input {
         device: u8,
@@ -161,6 +172,8 @@ impl Default for Timeouts {
 
 /// What to show once the headset is ready.
 pub enum Video {
+    /// No picture (audio only).
+    None,
     /// One picture, repeated.
     Still(Image),
     /// A live source, polled when a frame is due (`None` repeats the last picture).
@@ -170,6 +183,7 @@ pub enum Video {
 impl std::fmt::Debug for Video {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Video::None => "Video::None",
             Video::Still(_) => "Video::Still",
             Video::Live(_) => "Video::Live",
         })
@@ -182,6 +196,8 @@ pub struct Media {
     pub key: SliceKey,
     pub video: Video,
     pub fps: u32,
+    /// Also play the diagnostic tone.
+    pub tone: bool,
 }
 
 /// A producer of encoded pictures (a live encoder behind a closure). Never `Debug`-printed.
@@ -209,6 +225,15 @@ pub struct ControlSession {
     latest_poses: Option<Poses>,
     last_buttons: [Option<(u32, u32)>; 2],
     next_head_notice: u64,
+    tone: bool,
+    audio_due: Option<u64>,
+    audio_started: bool,
+    audio_next_at: u64,
+    audio_seq: u32,
+    audio_samples: u64,
+    mic: Reassembler,
+    mic_peak: u16,
+    next_mic_notice: u64,
     local_caps: Capabilities,
     ripc_receiver: StartupReceiver,
     peer_caps: Option<Capabilities>,
@@ -247,6 +272,15 @@ impl ControlSession {
             latest_poses: None,
             last_buttons: [None; 2],
             next_head_notice: 0,
+            tone: false,
+            audio_due: None,
+            audio_started: false,
+            audio_next_at: 0,
+            audio_seq: 0,
+            audio_samples: 0,
+            mic: Reassembler::new(),
+            mic_peak: 0,
+            next_mic_notice: 0,
             local_caps: Capabilities {
                 ids: ripc::PC_CAPABILITY_IDS.to_vec(),
                 system_id: 1,
@@ -279,13 +313,21 @@ impl ControlSession {
         self
     }
 
+    /// Play a quiet 440 Hz tone on the headset once the session has started. Diagnostic.
+    pub fn with_test_tone(mut self) -> Self {
+        self.tone = true;
+        self
+    }
+
     /// Configure video from a [`Media`] description.
     pub fn with_media(self, media: Media) -> Self {
         let mut s = match media.video {
+            Video::None => self,
             Video::Still(image) => self.with_still_image(media.key, image),
             Video::Live(source) => self.with_frame_source(media.key, source),
         };
         s.frame_interval_ns = 1_000_000_000 / u64::from(media.fps.clamp(1, 240));
+        s.tone = media.tone;
         s
     }
 
@@ -330,7 +372,12 @@ impl ControlSession {
         } else {
             self.video_due
         };
-        [self.deadline, video].into_iter().flatten().min()
+        let audio = if self.audio_started {
+            Some(self.audio_next_at)
+        } else {
+            self.audio_due
+        };
+        [self.deadline, video, audio].into_iter().flatten().min()
     }
 
     /// Frames seen on topic channels (not the built-in channel), by `(class, channel)`.
@@ -378,6 +425,7 @@ impl ControlSession {
             }
         }
         self.drive_video(now, &mut out);
+        self.drive_audio(now, &mut out);
         out
     }
 
@@ -410,6 +458,19 @@ impl ControlSession {
                     }
                 }
             }
+            audio::CHANNEL => {
+                if let Some(seg) = self.mic.push(frame) {
+                    if let Ok((_, samples)) = audio::decode(&seg) {
+                        self.mic_peak = self.mic_peak.max(audio::peak_i16(samples));
+                        if now >= self.next_mic_notice {
+                            self.next_mic_notice = now + NS_PER_MS * 1000;
+                            out.notices.push(Notice::Microphone {
+                                peak: std::mem::take(&mut self.mic_peak),
+                            });
+                        }
+                    }
+                }
+            }
             tracking::INPUT_TOPIC => {
                 if let Some(seg) = self.input_topic.push(frame) {
                     for i in tracking::decode_inputs(&seg).unwrap_or_default() {
@@ -439,6 +500,7 @@ impl ControlSession {
             self.fail(Failure::Timeout(self.stage), &mut out);
         } else {
             self.drive_video(now, &mut out);
+            self.drive_audio(now, &mut out);
         }
         out
     }
@@ -589,6 +651,7 @@ impl ControlSession {
         };
         let ids = ripc::negotiate(&self.local_caps, peer);
         self.ripc_confirmed = true;
+        self.audio_due = self.tone.then(|| now.saturating_add(AUDIO_DELAY_NS));
         self.video_due = self
             .media_key
             .is_some()
@@ -626,6 +689,49 @@ impl ControlSession {
     /// Send the image when it is due and the clock offset is known, then the mesh, then keep
     /// repeating video-only frames at a fixed rate. The first frames name no mesh; later ones name
     /// [`media::MESH_ID`] (the sequence the prototype used before the headset showed a picture).
+    /// Send due 10 ms tone blocks. A stall longer than 100 ms restarts the schedule instead of
+    /// bursting, so playback never receives a pile of old blocks.
+    fn drive_audio(&mut self, now: u64, out: &mut Output) {
+        let (Some(due), Some(offset)) = (self.audio_due, self.clock_offset()) else {
+            return;
+        };
+        if now < due || (self.audio_started && now < self.audio_next_at) {
+            return;
+        }
+        if !self.audio_started {
+            self.audio_started = true;
+            self.audio_next_at = now;
+            out.notices.push(Notice::ToneStarted);
+        } else if now - self.audio_next_at > 10 * AUDIO_BLOCK_NS {
+            self.audio_next_at = now;
+        }
+        while now >= self.audio_next_at {
+            let block = audio::tone_block(self.audio_samples, TONE_HZ, TONE_AMPLITUDE);
+            let stamp = (self.audio_next_at as i64).saturating_add(offset).max(0) as u64;
+            match audio::playback_frames(self.audio_seq, stamp, &block) {
+                Ok(frames) => {
+                    for f in &frames {
+                        out.to_peer.extend(f.encode());
+                    }
+                }
+                Err(e) => {
+                    let stage = self.stage;
+                    self.fail(
+                        Failure::Malformed {
+                            stage,
+                            detail: e.to_string(),
+                        },
+                        out,
+                    );
+                    return;
+                }
+            }
+            self.audio_seq = self.audio_seq.wrapping_add(2);
+            self.audio_samples += audio::BLOCK_FRAMES as u64;
+            self.audio_next_at += AUDIO_BLOCK_NS;
+        }
+    }
+
     fn drive_video(&mut self, now: u64, out: &mut Output) {
         let Some(offset) = self.clock_offset() else {
             return;
@@ -1268,6 +1374,7 @@ mod tests {
             key: media::media_key(&secret),
             video: Video::Live(source),
             fps: 30,
+            tone: false,
         });
         let sent = handshake(&mut s);
         let origin = probe_origin(&sent);
@@ -1290,6 +1397,105 @@ mod tests {
         assert!(
             s.tick(now + 10 * MS).to_peer.is_empty(),
             "not before the next frame"
+        );
+    }
+
+    fn started_session(s: &mut ControlSession) -> i64 {
+        let sent = handshake(s);
+        let origin = probe_origin(&sent);
+        s.on_bytes(20 * MS, &quest(4, MessageType::Echo, vec![]));
+        let theirs = origin + 5 * MS as i64;
+        s.on_bytes(25 * MS, &echo_reply(1, origin, theirs, theirs));
+        s.on_bytes(30 * MS, &headset_offer(0));
+        s.clock_offset().unwrap()
+    }
+
+    fn audio_messages(bytes: &[u8]) -> Vec<(u32, u64)> {
+        let mut r = unlink_proto::tracking::Reassembler::new();
+        let mut out = Vec::new();
+        for f in topic_frames(bytes).iter().filter(|f| f.header.channel == 6) {
+            let seq = u32::from_le_bytes(f.payload[0..4].try_into().unwrap());
+            if let Some(seg) = r.push(f) {
+                let (ts, samples) = unlink_proto::audio::decode(&seg).unwrap();
+                assert_eq!(samples.len(), 3840);
+                out.push((seq - 1, ts));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_tone_starts_after_startup_in_ten_millisecond_blocks_without_bursting() {
+        let mut s = ControlSession::new(Timeouts::default(), 0).with_test_tone();
+        let offset = started_session(&mut s);
+        assert!(
+            audio_messages(&s.tick(500 * MS).to_peer).is_empty(),
+            "not yet"
+        );
+        let first = s.tick(1030 * MS);
+        assert!(first.notices.contains(&Notice::ToneStarted));
+        let m = audio_messages(&first.to_peer);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].0, 0);
+        assert_eq!(m[0].1 as i64, 1030 * MS as i64 + offset);
+        let m = audio_messages(&s.tick(1060 * MS).to_peer);
+        assert_eq!(
+            m.iter().map(|x| x.0).collect::<Vec<_>>(),
+            [2, 4, 6],
+            "10 ms apart"
+        );
+        assert!(s.next_deadline().is_some_and(|d| d <= 1070 * MS));
+        // A 2 s stall restarts the schedule: one block, not 200.
+        let m = audio_messages(&s.tick(3060 * MS).to_peer);
+        assert_eq!(m.len(), 1);
+        assert!(
+            !s.tick(3061 * MS).notices.contains(&Notice::ToneStarted),
+            "announced once"
+        );
+    }
+
+    #[test]
+    fn no_tone_is_sent_unless_asked_for() {
+        let mut s = ControlSession::new(Timeouts::default(), 0);
+        started_session(&mut s);
+        assert!(audio_messages(&s.tick(5000 * MS).to_peer).is_empty());
+    }
+
+    #[test]
+    fn microphone_peak_is_reported_about_once_a_second() {
+        let mut s = ControlSession::new(Timeouts::default(), 0);
+        started_session(&mut s);
+        let mic = |seq: u32, peak: i16| {
+            let mut samples = vec![0u8; 960];
+            samples[10..12].copy_from_slice(&peak.to_le_bytes());
+            let mut seg = ((1u64 << 48) | (1u64 << 32)).to_le_bytes().to_vec();
+            seg.extend(5u64.to_le_bytes());
+            seg.extend((1u64 | (2u64 << 32) | (960u64 << 35)).to_le_bytes());
+            seg.extend(samples);
+            let mut prefix = seq.to_le_bytes().to_vec();
+            prefix.extend(0u32.to_le_bytes());
+            prefix.extend(((seg.len() / 8) as u32).to_le_bytes());
+            let mut body = (seq + 1).to_le_bytes().to_vec();
+            body.extend(seg);
+            let mut out = Frame::new(0x10, 6, prefix).unwrap().encode();
+            out.extend(Frame::new(0x10, 6, body).unwrap().encode());
+            out
+        };
+        let peaks = |o: &Output| {
+            o.notices
+                .iter()
+                .filter_map(|n| match n {
+                    Notice::Microphone { peak } => Some(*peak),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(peaks(&s.on_bytes(100 * MS, &mic(0, -1605))), [1605]);
+        assert!(peaks(&s.on_bytes(500 * MS, &mic(2, 900))).is_empty());
+        assert_eq!(
+            peaks(&s.on_bytes(1200 * MS, &mic(4, 20))),
+            [900],
+            "max since the last report"
         );
     }
 

@@ -261,6 +261,7 @@ fn the_still_image_arrives_decryptable_after_the_headset_completes_startup() {
                 key: media_key(&secret),
                 video: unlink_server::control_session::Video::Still(image),
                 fps: 15,
+                tone: false,
             }),
             &mut |_| {},
             &mut |_| {},
