@@ -14,6 +14,7 @@ pub mod audio;
 pub mod builtin;
 pub mod capnp;
 pub mod control;
+pub mod driver_link;
 pub mod error;
 pub mod launch;
 pub mod mdns;

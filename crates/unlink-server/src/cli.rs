@@ -67,6 +67,9 @@ pub struct SessionArgs {
     /// Frames per second for `--test-pattern`.
     #[arg(long, default_value_t = 30)]
     pub fps: u32,
+    /// Take pictures from the SteamVR driver over the local link instead of a test source.
+    #[arg(long, conflicts_with_all = ["test_image", "test_pattern"])]
+    pub driver_link: bool,
     /// After launch, play a quiet 440 Hz test tone on the headset. Diagnostic.
     #[arg(long)]
     pub test_tone: bool,

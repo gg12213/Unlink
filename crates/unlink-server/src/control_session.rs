@@ -117,7 +117,7 @@ pub enum RuntimeIpc {
     ConfirmSent,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Notice {
     Reached(Stage),
     RuntimeIpc(RuntimeIpc),
@@ -127,6 +127,8 @@ pub enum Notice {
     StillImageSent,
     /// The rectification mesh was written; repeated frames follow.
     MeshSent,
+    /// A fresh tracking snapshot for the driver (at most every 4 ms).
+    Tracking(Box<unlink_proto::driver_link::Tracking>),
     /// The test tone started.
     ToneStarted,
     /// The loudest microphone sample in the last second (signed 16-bit scale).
@@ -147,7 +149,7 @@ pub enum Notice {
     Failed(Failure),
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Output {
     /// Bytes to write on the server socket.
     pub to_peer: Vec<u8>,
@@ -177,7 +179,7 @@ pub enum Video {
     /// One picture, repeated.
     Still(Image),
     /// A live source, polled when a frame is due (`None` repeats the last picture).
-    Live(Box<dyn FnMut() -> Option<Image> + Send>),
+    Live(Box<dyn FnMut() -> Option<Picture> + Send>),
 }
 
 impl std::fmt::Debug for Video {
@@ -200,8 +202,38 @@ pub struct Media {
     pub tone: bool,
 }
 
+/// One encoded picture from a live source, with what the source knows about it.
+#[derive(Clone, PartialEq)]
+pub struct Picture {
+    pub image: Image,
+    /// The head pose it was rendered for (headset clock); `None` uses the latest tracked pose.
+    pub pose: Option<unlink_proto::tracking::Pose>,
+    /// Width and height in pixels of both eyes together; `None` assumes 1920x1088.
+    pub size: Option<(u32, u32)>,
+}
+
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Picture")
+            .field("video_len", &self.image.video.len())
+            .field("pose", &self.pose.is_some())
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+impl Picture {
+    pub fn new(image: Image) -> Self {
+        Self {
+            image,
+            pose: None,
+            size: None,
+        }
+    }
+}
+
 /// A producer of encoded pictures (a live encoder behind a closure). Never `Debug`-printed.
-struct FrameSource(Box<dyn FnMut() -> Option<Image> + Send>);
+struct FrameSource(Box<dyn FnMut() -> Option<Picture> + Send>);
 
 impl std::fmt::Debug for FrameSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -225,6 +257,10 @@ pub struct ControlSession {
     latest_poses: Option<Poses>,
     last_buttons: [Option<(u32, u32)>; 2],
     next_head_notice: u64,
+    latest_inputs: [Option<tracking::ControllerInput>; 2],
+    tracking_dirty: bool,
+    tracking_seq: u32,
+    next_tracking_at: u64,
     tone: bool,
     audio_due: Option<u64>,
     audio_started: bool,
@@ -246,6 +282,8 @@ pub struct ControlSession {
     media_key: Option<SliceKey>,
     /// The picture sent next (and repeated until the source supplies a newer one).
     current: Option<Image>,
+    current_pose: Option<unlink_proto::tracking::Pose>,
+    current_size: Option<(u32, u32)>,
     source: Option<FrameSource>,
     video_due: Option<u64>,
     video_started: bool,
@@ -272,6 +310,10 @@ impl ControlSession {
             latest_poses: None,
             last_buttons: [None; 2],
             next_head_notice: 0,
+            latest_inputs: [None; 2],
+            tracking_dirty: false,
+            tracking_seq: 0,
+            next_tracking_at: 0,
             tone: false,
             audio_due: None,
             audio_started: false,
@@ -296,6 +338,8 @@ impl ControlSession {
             pending_echo: None,
             media_key: None,
             current: None,
+            current_pose: None,
+            current_size: None,
             source: None,
             video_due: None,
             video_started: false,
@@ -335,7 +379,7 @@ impl ControlSession {
     pub fn with_frame_source(
         mut self,
         key: SliceKey,
-        source: Box<dyn FnMut() -> Option<Image> + Send>,
+        source: Box<dyn FnMut() -> Option<Picture> + Send>,
     ) -> Self {
         self.media_key = Some(key);
         self.source = Some(FrameSource(source));
@@ -424,6 +468,7 @@ impl ControlSession {
                 ),
             }
         }
+        self.maybe_emit_tracking(now, &mut out);
         self.drive_video(now, &mut out);
         self.drive_audio(now, &mut out);
         out
@@ -432,6 +477,49 @@ impl ControlSession {
     /// The most recent valid pose message from the headset.
     pub fn latest_poses(&self) -> Option<&Poses> {
         self.latest_poses.as_ref()
+    }
+
+    /// Hand the driver the latest state, at most every 4 ms, once the clock offset is known.
+    fn maybe_emit_tracking(&mut self, now: u64, out: &mut Output) {
+        if !self.tracking_dirty || now < self.next_tracking_at {
+            return;
+        }
+        let (Some(offset), Some(poses)) = (self.clock_offset(), self.latest_poses.as_ref()) else {
+            return;
+        };
+        use unlink_proto::driver_link as link;
+        let pose = |p: &tracking::Pose| link::Pose {
+            orientation: p.orientation,
+            position: p.position,
+            time_ns: p.timestamp_ns,
+        };
+        let hand = |d: u8| link::Controller {
+            pose: poses
+                .controllers
+                .iter()
+                .find(|(id, _)| *id == d)
+                .map(|(_, p)| pose(p)),
+            input: self.latest_inputs[usize::from(d)].map(|i| link::ControllerInput {
+                pressed: i.pressed,
+                touched: i.touched,
+                trigger: i.trigger(),
+                grip: i.grip(),
+                stick: i.stick,
+            }),
+        };
+        let head = poses.head.as_ref().map(pose);
+        let age_ns = head.map_or(0, |h| (now as i64).saturating_add(offset) - h.time_ns);
+        let snapshot = link::Tracking {
+            sequence: self.tracking_seq,
+            age_ns,
+            head,
+            left: hand(0),
+            right: hand(1),
+        };
+        self.tracking_seq = self.tracking_seq.wrapping_add(1);
+        self.tracking_dirty = false;
+        self.next_tracking_at = now + 4 * NS_PER_MS;
+        out.notices.push(Notice::Tracking(Box::new(snapshot)));
     }
 
     fn on_tracking_frame(
@@ -455,6 +543,7 @@ impl ControlSession {
                             }
                         }
                         self.latest_poses = Some(poses);
+                        self.tracking_dirty = true;
                     }
                 }
             }
@@ -474,6 +563,8 @@ impl ControlSession {
             tracking::INPUT_TOPIC => {
                 if let Some(seg) = self.input_topic.push(frame) {
                     for i in tracking::decode_inputs(&seg).unwrap_or_default() {
+                        self.latest_inputs[usize::from(i.device)] = Some(i);
+                        self.tracking_dirty = true;
                         let bits = (i.pressed, i.touched);
                         let slot = &mut self.last_buttons[usize::from(i.device)];
                         if *slot != Some(bits) {
@@ -744,7 +835,9 @@ impl ControlSession {
         }
         if let Some(source) = self.source.as_mut() {
             if let Some(next) = (source.0)() {
-                self.current = Some(next);
+                self.current = Some(next.image);
+                self.current_pose = next.pose;
+                self.current_size = next.size;
             }
         }
         let (Some(key), Some(image)) = (self.media_key.as_ref(), self.current.as_ref()) else {
@@ -761,7 +854,9 @@ impl ControlSession {
             },
             timestamp_ns: (now as i64).saturating_add(offset),
             fov_tangents: FrameInfo::UNIT_FOV,
-            pose: self.latest_poses.as_ref().and_then(|p| p.head),
+            pose: self
+                .current_pose
+                .or_else(|| self.latest_poses.as_ref().and_then(|p| p.head)),
         };
         // Parameter sets travel with the first frame only.
         let current;
@@ -777,7 +872,10 @@ impl ControlSession {
         let sealed = media::frame_chunks(&info, image)
             .and_then(|c| media::seal_chunks(self.slice_seq, &c, key));
         let mesh = if first {
-            media::rectify_mesh_frames(media::STILL_WIDTH, media::STILL_HEIGHT, media::MESH_ID)
+            let (w, h) = self
+                .current_size
+                .unwrap_or((media::STILL_WIDTH, media::STILL_HEIGHT));
+            media::rectify_mesh_frames(w, h, media::MESH_ID)
         } else {
             Ok(Vec::new())
         };
@@ -1050,6 +1148,61 @@ mod tests {
         let mut out = Frame::new(0x10, 0x23, header).unwrap().encode();
         out.extend(Frame::new(0x10, 0x23, body).unwrap().encode());
         out
+    }
+
+    /// A topic-0x22 message with only a head pose (identity orientation) at `time_ns`.
+    fn pose_message(seq: u32, time_ns: i64) -> Vec<u8> {
+        let mut w = [0u64; 32];
+        w[0] = (18u64 << 32) | (2u64 << 48);
+        w[20] = (11u64 << 32); // pointer 1: struct of 11 data words at word 21
+        let mut pose = [0u8; 88];
+        pose[60..64].copy_from_slice(&1.0f32.to_le_bytes());
+        pose[80..88].copy_from_slice(&time_ns.to_le_bytes());
+        for (i, c) in pose.chunks(8).enumerate() {
+            w[21 + i] = u64::from_le_bytes(c.try_into().unwrap());
+        }
+        let seg: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let mut header = seq.to_le_bytes().to_vec();
+        header.extend(0u32.to_le_bytes());
+        header.extend(((seg.len() / 8) as u32).to_le_bytes());
+        let mut body = (seq + 1).to_le_bytes().to_vec();
+        body.extend(seg);
+        let mut out = Frame::new(0x10, 0x22, header).unwrap().encode();
+        out.extend(Frame::new(0x10, 0x22, body).unwrap().encode());
+        out
+    }
+
+    fn snapshots(o: &Output) -> Vec<unlink_proto::driver_link::Tracking> {
+        o.notices
+            .iter()
+            .filter_map(|n| match n {
+                Notice::Tracking(t) => Some((**t).clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tracking_snapshots_wait_for_the_clock_and_are_throttled_with_an_age() {
+        let mut s = ControlSession::new(Timeouts::default(), 0);
+        // Before the clock offset is known nothing is emitted.
+        assert!(snapshots(&s.on_bytes(5 * MS, &pose_message(0, 1_000))).is_empty());
+        let offset = started_session(&mut s);
+        let t1 = 100 * MS;
+        let sample = t1 as i64 + offset - 7_000_000;
+        let first = snapshots(&s.on_bytes(t1, &pose_message(10, sample)));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].age_ns, 7_000_000);
+        assert_eq!(first[0].head.unwrap().time_ns, sample);
+        assert_eq!((first[0].left.pose, first[0].left.input), (None, None));
+        // Within 4 ms: held back; once the window passes, the newest state goes out.
+        assert!(snapshots(&s.on_bytes(t1 + 2 * MS, &pose_message(12, sample + 2))).is_empty());
+        let next = snapshots(&s.on_bytes(t1 + 5 * MS, &pose_message(14, sample + 5)));
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].sequence, first[0].sequence + 1);
+        assert_eq!(next[0].head.unwrap().time_ns, sample + 5);
+        // Nothing new, nothing sent.
+        assert!(snapshots(&s.tick(t1 + 50 * MS)).is_empty());
     }
 
     #[test]
@@ -1362,12 +1515,14 @@ mod tests {
         let secret = [7u8; 64];
         let key = media::media_key(&secret);
         let mut n = 0u8;
-        let source: Box<dyn FnMut() -> Option<Image> + Send> = Box::new(move || {
+        let source: Box<dyn FnMut() -> Option<Picture> + Send> = Box::new(move || {
             n += 1;
             // The encoder is slow: no picture on every third poll, so the last one repeats.
-            (n % 3 != 0).then(|| Image {
-                config: tiny_image().config,
-                video: vec![n; 16],
+            (n % 3 != 0).then(|| {
+                Picture::new(Image {
+                    config: tiny_image().config,
+                    video: vec![n; 16],
+                })
             })
         });
         let mut s = ControlSession::new(Timeouts::default(), 0).with_media(Media {

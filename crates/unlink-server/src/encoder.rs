@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::control_session::Picture;
 use unlink_proto::media::{self, Image};
 
 /// Frames are 1920x1088, the size the rectification mesh and metadata assume.
@@ -274,9 +275,15 @@ impl LiveVideo {
 
     /// A frame source for the session: a new picture when the encoder has produced one since the
     /// last call, otherwise `None` (the session repeats the previous picture).
-    pub fn source(&self) -> Box<dyn FnMut() -> Option<Image> + Send> {
+    pub fn source(&self) -> Box<dyn FnMut() -> Option<Picture> + Send> {
         let latest = Arc::clone(&self.latest);
-        Box::new(move || latest.lock().unwrap_or_else(|p| p.into_inner()).take())
+        Box::new(move || {
+            latest
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+                .map(Picture::new)
+        })
     }
 
     /// The encoder stopped on its own (ffmpeg exited or a pipe closed).
@@ -401,8 +408,8 @@ mod tests {
         let end = Instant::now() + Duration::from_secs(20);
         let mut got = 0;
         while got < 3 && Instant::now() < end {
-            if let Some(image) = source() {
-                assert!(!image.config.is_empty() && !image.video.is_empty());
+            if let Some(p) = source() {
+                assert!(!p.image.config.is_empty() && !p.image.video.is_empty());
                 got += 1;
             }
             std::thread::sleep(Duration::from_millis(20));

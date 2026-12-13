@@ -22,6 +22,7 @@ use crate::cli::SessionArgs;
 use crate::commands::{EXIT_INVALID_INPUT, EXIT_RUNTIME};
 use crate::control_session::{Media, Video};
 use crate::discovery::{Advertisement, Responder};
+use crate::driver_feed::DriverFeed;
 use crate::encoder::{EncoderConfig, LiveVideo, default_ffmpeg};
 use crate::identity::load_or_create;
 use crate::listener::{NetEvent, Outcome, run_pairing_held};
@@ -94,6 +95,8 @@ struct Context {
 enum Source {
     Still(Image),
     Live(LiveVideo),
+    /// Frames come from the SteamVR driver over the local link.
+    Driver(DriverFeed),
     /// Audio only.
     Silent,
 }
@@ -113,6 +116,12 @@ impl Source {
                 key,
                 video: Video::None,
                 fps,
+                tone,
+            },
+            Source::Driver(feed) => Media {
+                key,
+                video: Video::Live(feed.source()),
+                fps: feed.fps().unwrap_or(fps),
                 tone,
             },
             Source::Live(live) => Media {
@@ -151,6 +160,16 @@ fn load_source(opts: &SessionArgs, out: &mut impl Write) -> Result<Option<Source
             config.codec, config.bitrate_mbps, config.fps
         );
         return Ok(Some(Source::Live(live)));
+    }
+    if opts.driver_link {
+        let dir = crate::driver_link_io::default_dir()?;
+        let feed = DriverFeed::start(&dir)?;
+        let _ = writeln!(
+            out,
+            "Driver link: listening on 127.0.0.1:{} (credentials in the per-user link directory).",
+            feed.port()
+        );
+        return Ok(Some(Source::Driver(feed)));
     }
     if opts.test_tone {
         return Ok(Some(Source::Silent));
@@ -392,6 +411,10 @@ fn attempt(ctx: &Context, mode: Mode, out: &mut impl Write) -> Result<Attempt, S
                 ctx.tx.clone(),
                 &ctx.rx,
                 media,
+                match &ctx.video {
+                    Some(Source::Driver(f)) => Some(f),
+                    _ => None,
+                },
                 ctx.show_tracking,
                 out,
             );
@@ -428,6 +451,7 @@ fn serve_launch(
     tx: mpsc::Sender<NetEvent>,
     rx: &mpsc::Receiver<NetEvent>,
     media: Option<Media>,
+    feed: Option<&DriverFeed>,
     show_tracking: bool,
     out: &mut impl Write,
 ) -> bool {
@@ -435,8 +459,12 @@ fn serve_launch(
     use crate::launch_io::{LaunchOutcome, run_launch};
     let out = std::cell::RefCell::new(out);
     let mut on_notice = |n: &Notice| {
+        if let Some(f) = feed {
+            f.on_notice(n);
+        }
         let mut o = out.borrow_mut();
         match n {
+            Notice::Tracking(_) => {}
             Notice::Reached(s) => {
                 let _ = writeln!(o, "Launch: {}.", s.describe());
             }
