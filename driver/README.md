@@ -46,11 +46,24 @@ $env:UNLINK_CPP_INTEROP_EXE = "<build dir>\interop_client.exe"
 cargo test -p unlink-server --test cpp_interop -- --ignored
 ```
 
-## Use
+## First SteamVR load test
 
-Registering a driver changes your SteamVR configuration, so do it yourself:
-`vrpathreg adddriver <dir>/unlink` (and `removedriver` to undo). The driver stays idle unless an
-Unlink server is running, so it will not take over SteamVR when you use another headset. Start
-the server with `unlink run --driver-link`, then SteamVR.
+This is the first time the driver meets SteamVR, so expect problems. Registering a driver changes
+your SteamVR configuration, so do it yourself and undo it afterwards.
+
+1. Build the package: `pwsh scripts/build-driver.ps1 -Install target/driver-package`.
+2. Pair once with `unlink pair` if you have not (a stored pairing is needed for `run`).
+3. Start the server: `unlink run --driver-link --show-tracking`. It writes a small token file
+   (per user, in `%LOCALAPPDATA%\Unlink`) that tells the driver a server exists.
+4. Register: `vrpathreg adddriver <full path>\target\driver-package\unlink`
+   (`vrpathreg` is in SteamVR's `bin\win64` folder). Undo with `vrpathreg removedriver <same path>`.
+5. Start SteamVR and put the headset on. Look at SteamVR's `vrserver` log for lines from the
+   driver, and at the server's stderr for the driver connecting and frames arriving.
+
+What would count as success, in order: the driver loads (SteamVR lists a headset and two
+controllers); the server reports a driver connected; frames arrive at the server; the headset
+shows the SteamVR scene. Report which step stopped, and the first error line from each log.
+Do not paste pairing codes or addresses from the logs into public issues.
+Floor height and play-area offsets are expected to need manual adjustment.
 
 The OpenVR header is from Valve's OpenVR SDK (BSD 3-clause); see `LICENSE.openvr`.
