@@ -123,7 +123,7 @@ pub fn run_launch(
                 }
             }
             Some(NetEvent::Data(id, bytes)) => {
-                tracing::debug!(socket = id, len = bytes.len(), "launch bytes received");
+                tracing::trace!(socket = id, len = bytes.len(), "launch bytes received");
                 if active.as_ref().is_some_and(|a| a.client == id) {
                     out = active.as_mut().map(|a| a.session.on_bytes(t_ns, &bytes));
                 } else if let Some(c) = conns.get_mut(&id) {
@@ -167,7 +167,7 @@ pub fn run_launch(
                 let write = conns
                     .get_mut(&a.server)
                     .map(|c| c.stream.write_all(&out.to_peer));
-                tracing::debug!(
+                tracing::trace!(
                     len = out.to_peer.len(),
                     ok = matches!(write, Some(Ok(()))),
                     "wrote to launch server socket"
