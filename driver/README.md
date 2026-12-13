@@ -21,7 +21,7 @@ never run against a headset.**
 
 Known gaps:
 
-- The encoder uses the Windows hardware HEVC encoder (NVIDIA, AMD and Intel expose one) and has no software fallback; only NVIDIA was tried. Frames are single-slice, so a frame over 262,140 bytes cannot be sent yet: the probe's largest 1080-line frame at 100 Mb/s was about 199 KB, but a larger keyframe could exceed the limit.
+- The encoder uses the Windows hardware HEVC encoder (NVIDIA, AMD and Intel expose one) and has no software fallback; only NVIDIA was tried. Frames are single-slice, so a frame over 262,140 bytes cannot be sent yet: the probe's largest 1080-line frame at 100 Mb/s was about 199 KB, but a larger keyframe could exceed the limit. The first SteamVR run produced keyframes of 514 to 524 KB, all skipped by the server. Codec properties only take effect when set before the media types, and a quantiser floor (`min_qp`, 36) now keeps even a worst-case noise picture at 238 KB in the probe (`PROBE_NOISE=1`); the cost is sharpness until a picture can span several frames.
 - SteamVR does not say which head pose a `Present()` used; the driver echoes the newest pose it
   published. Measure on hardware.
 - Display geometry (resolution, field of view, no distortion) is a placeholder, not calibrated.

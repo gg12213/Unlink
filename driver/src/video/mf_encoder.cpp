@@ -5,6 +5,7 @@
 //
 // Verification status: exercised only by tests/encoder_probe.cpp on one NVIDIA GPU (the probe
 // checks parameter sets, keyframe forcing and ffmpeg-decodable output). Not run inside SteamVR.
+#include <cstdlib>
 #include <Windows.h>
 #include <codecapi.h>
 #include <d3d11.h>
@@ -86,6 +87,7 @@ public:
         if (!create_transform(reason)) return false;
         if (!setup_device(device, reason)) return false;
         if (!setup_types(reason)) return false;
+        if (!unapplied_.empty()) name_ += " [not applied: " + unapplied_ + "]";
         if (!setup_converter(device, reason)) return false;
         transform_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
@@ -214,14 +216,15 @@ private:
         return true;
     }
 
-    void set_codec(const GUID& key, VARTYPE type, ULONG value) {
+    void set_codec(const char* label, const GUID& key, VARTYPE type, ULONG value) {
         if (!codec_) return;
         VARIANT v;
         VariantInit(&v);
         v.vt = type;
         if (type == VT_BOOL) v.boolVal = value ? VARIANT_TRUE : VARIANT_FALSE;
         else v.ulVal = value;
-        codec_->SetValue(&key, &v);  // best effort: not every encoder supports every key
+        // Best effort: not every encoder supports every key. Remember what was refused.
+        if (FAILED(codec_->SetValue(&key, &v))) unapplied_ += std::string(unapplied_.empty() ? "" : ",") + (label + 9);
     }
 
     bool setup_types(std::string& reason) {
@@ -235,25 +238,31 @@ private:
         MFSetAttributeRatio(out.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         out->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         out->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8);
-        HRESULT hr = transform_->SetOutputType(0, out.Get(), 0);
-        if (FAILED(hr)) {
-            reason = hr_text("SetOutputType", hr);
-            return false;
-        }
-        set_codec(CODECAPI_AVLowLatencyMode, VT_BOOL, 1);
-        set_codec(CODECAPI_AVEncCommonRateControlMode, VT_UI4, eAVEncCommonRateControlMode_CBR);
-        set_codec(CODECAPI_AVEncCommonMeanBitRate, VT_UI4, params_.bitrate_kbps * 1000u);
+        // Codec properties go in before the media types: the hardware encoder ignores them after.
+        set_codec("CODECAPI_AVLowLatencyMode", CODECAPI_AVLowLatencyMode, VT_BOOL, 1);
+        set_codec("CODECAPI_AVEncCommonRateControlMode", CODECAPI_AVEncCommonRateControlMode, VT_UI4, eAVEncCommonRateControlMode_CBR);
+        set_codec("CODECAPI_AVEncCommonMeanBitRate", CODECAPI_AVEncCommonMeanBitRate, VT_UI4, params_.bitrate_kbps * 1000u);
         // Bound the rate-control buffer so one frame cannot exceed what a single slice frame can
         // carry (262,140 bytes = 2.09 Mbit). Best effort: the encoder may ignore it.
         {
             const unsigned fps = params_.fps ? params_.fps : 72;
             const unsigned long long per_frame = params_.bitrate_kbps * 1000ull / fps;
             const unsigned long long cap = 1900000ull;
-            set_codec(CODECAPI_AVEncCommonBufferSize, VT_UI4,
+            set_codec("CODECAPI_AVEncCommonBufferSize", CODECAPI_AVEncCommonBufferSize, VT_UI4,
                       static_cast<unsigned>(per_frame * 14 / 10 < cap ? per_frame * 14 / 10 : cap));
         }
-        set_codec(CODECAPI_AVEncMPVGOPSize, VT_UI4, (params_.fps ? params_.fps : 72) * 3600u);
-        set_codec(CODECAPI_AVEncMPVDefaultBPictureCount, VT_UI4, 0);
+        // Lowest quantiser the encoder may use. Without a floor the first keyframe came out at
+        // 0.5 to 0.9 MB, far over the 262,140-byte frame limit; QP 36 kept a worst-case noise
+        // picture under the limit (238 KB) and real content well under it. Costs sharpness; revisit once a
+        // picture can span several frames.
+        set_codec("CODECAPI_AVEncVideoMinQP", CODECAPI_AVEncVideoMinQP, VT_UI4, params_.min_qp);
+        set_codec("CODECAPI_AVEncMPVGOPSize", CODECAPI_AVEncMPVGOPSize, VT_UI4, (params_.fps ? params_.fps : 72) * 3600u);
+        set_codec("CODECAPI_AVEncMPVDefaultBPictureCount", CODECAPI_AVEncMPVDefaultBPictureCount, VT_UI4, 0);
+        HRESULT hr = transform_->SetOutputType(0, out.Get(), 0);
+        if (FAILED(hr)) {
+            reason = hr_text("SetOutputType", hr);
+            return false;
+        }
 
         for (DWORD i = 0;; ++i) {
             Com<IMFMediaType> in;
@@ -454,6 +463,7 @@ private:
 
     EncoderParams params_;
     std::string name_ = "Media Foundation HEVC";
+    std::string unapplied_;
     bool com_ = false, started_ = false, async_ = false, provides_samples_ = false;
     Com<IMFTransform> transform_;
     Com<IMFMediaEventGenerator> events_;

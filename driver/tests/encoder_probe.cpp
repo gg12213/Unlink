@@ -4,6 +4,7 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -74,6 +75,8 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> pixels(size_t(params.width) * params.height * 4);
     size_t total = 0, keyframes = 0, produced = 0, largest = 0;
     int bad = 0;
+    const bool noise = std::getenv("PROBE_NOISE") != nullptr;
+    uint32_t seed = 12345;
     double encode_ms = 0;
     for (int f = 0; f < frames; ++f) {
         // A coloured gradient with a moving bar, so the codec has real motion to code.
@@ -86,6 +89,11 @@ int main(int argc, char** argv) {
                 p[1] = in_bar ? 255 : uint8_t(y * 255 / params.height);
                 p[2] = in_bar ? 255 : uint8_t(128 + 100 * ((f / 8) % 2));
                 p[3] = 255;
+                if (noise) {
+                    seed = seed * 1664525u + 1013904223u;
+                    const int n = int(seed >> 24) - 128;
+                    for (int c = 0; c < 3; ++c) p[c] = uint8_t(std::clamp(int(p[c]) + n / 3, 0, 255));
+                }
             }
         context->UpdateSubresource(texture.Get(), 0, nullptr, pixels.data(), params.width * 4, 0);
         const bool force = f == 0 || f == frames / 2;
@@ -106,6 +114,7 @@ int main(int argc, char** argv) {
         std::fwrite(frame.data.data(), 1, frame.data.size(), out);
         if (frame.keyframe) {
             ++keyframes;
+            std::printf("keyframe at frame %d: %zu bytes\n", f, frame.data.size());
             if (!(has_nal(frame.data, 32, 32) && has_nal(frame.data, 33, 33) && has_nal(frame.data, 34, 34))) {
                 std::fprintf(stderr, "frame %d: keyframe without VPS/SPS/PPS\n", f);
                 ++bad;

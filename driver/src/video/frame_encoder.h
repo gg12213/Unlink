@@ -15,6 +15,7 @@ struct EncoderParams {
     uint32_t width = 0, height = 0;
     uint32_t fps = 72;
     uint32_t bitrate_kbps = 100000;
+    uint32_t min_qp = 36;  // quality floor that keeps keyframes inside the single-frame limit
 };
 
 struct EncodedFrame {
