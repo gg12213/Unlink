@@ -10,6 +10,7 @@ pub mod commands;
 pub mod discovery;
 pub mod mdns_io;
 pub mod pairing_machine;
+pub mod trust;
 
 use std::process::ExitCode;
 

@@ -12,6 +12,7 @@ use unlink_proto::transport::FrameDecoder;
 use crate::cli::Command;
 use crate::discovery::{Advertisement, INSTANCE, Responder};
 use crate::mdns_io::{MulticastSocket, serve};
+use crate::trust::{SecretStore, StoreError, open_default_store};
 
 /// Exit code for command-line usage errors.
 pub const EXIT_USAGE: u8 = 2;
@@ -22,12 +23,22 @@ pub const EXIT_INVALID_INPUT: u8 = 4;
 /// Exit code for runtime failures (network, interrupt handler).
 pub const EXIT_RUNTIME: u8 = 5;
 
+/// Opens the credential store on demand, so commands that do not need it never touch it.
+pub type StoreOpener<'a> = &'a dyn Fn() -> Result<Box<dyn SecretStore>, StoreError>;
+
 pub fn run(command: &Command, out: &mut impl Write, err: &mut impl Write) -> ExitCode {
-    ExitCode::from(execute(command, out, err))
+    ExitCode::from(execute(command, &open_default_store, out, err))
 }
 
-fn execute(command: &Command, out: &mut impl Write, err: &mut impl Write) -> u8 {
+fn execute(
+    command: &Command,
+    open: StoreOpener<'_>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> u8 {
     match command {
+        Command::Status => status(open, out, err),
+        Command::Forget => forget(open, out, err),
         Command::Advertise {
             address,
             port,
@@ -47,10 +58,11 @@ fn execute(command: &Command, out: &mut impl Write, err: &mut impl Write) -> u8 
                     "the pairing listener, since headsets announce themselves only by connecting",
                 ),
                 Command::Pair => ("pair", "the pairing handshake"),
-                Command::Status => ("status", "pairing storage and the connection state machine"),
-                Command::Forget => ("forget", "secure credential storage"),
                 Command::Run => ("run", "the streaming session"),
-                Command::InspectFrames { .. } | Command::Advertise { .. } => {
+                Command::Status
+                | Command::Forget
+                | Command::InspectFrames { .. }
+                | Command::Advertise { .. } => {
                     unreachable!("handled above")
                 }
             };
@@ -183,13 +195,55 @@ fn advertise(
     }
 }
 
+fn status(open: StoreOpener<'_>, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    let loaded = open().and_then(|s| s.load());
+    match loaded {
+        Ok(Some(rec)) => {
+            let _ = writeln!(out, "Paired headset: yes (id {})", rec.short_fingerprint());
+        }
+        Ok(None) => {
+            let _ = writeln!(out, "Paired headset: none");
+        }
+        Err(e) => {
+            let _ = writeln!(err, "error: {e}");
+            return EXIT_RUNTIME;
+        }
+    }
+    let _ = writeln!(
+        out,
+        "Connection: not running (this command reports stored pairing only; live connection status arrives with the server loop)"
+    );
+    0
+}
+
+fn forget(open: StoreOpener<'_>, out: &mut impl Write, err: &mut impl Write) -> u8 {
+    match open().and_then(|s| s.delete()) {
+        Ok(true) => {
+            let _ = writeln!(
+                out,
+                "Pairing removed. Pair again from the headset to reconnect."
+            );
+            0
+        }
+        Ok(false) => {
+            let _ = writeln!(out, "No pairing was stored; nothing to remove.");
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "error: could not remove the pairing: {e}");
+            EXIT_RUNTIME
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trust::MemoryStore;
 
     fn run_cmd(c: Command) -> (u8, String, String) {
         let (mut o, mut e) = (Vec::new(), Vec::new());
-        let code = execute(&c, &mut o, &mut e);
+        let code = execute(&c, &|| Ok(Box::new(MemoryStore::default())), &mut o, &mut e);
         (
             code,
             String::from_utf8(o).unwrap(),
@@ -199,13 +253,7 @@ mod tests {
 
     #[test]
     fn unimplemented_commands_fail_loudly_without_success_text() {
-        for c in [
-            Command::Devices,
-            Command::Pair,
-            Command::Status,
-            Command::Forget,
-            Command::Run,
-        ] {
+        for c in [Command::Devices, Command::Pair, Command::Run] {
             let (code, out, err) = run_cmd(c);
             assert_eq!(code, EXIT_NOT_IMPLEMENTED);
             assert!(out.is_empty());
@@ -265,5 +313,99 @@ mod tests {
             run_cmd(Command::InspectFrames { hex: "zz".into() }).0,
             EXIT_INVALID_INPUT
         );
+    }
+}
+
+#[cfg(test)]
+mod store_command_tests {
+    use super::*;
+    use crate::pairing_machine::Secret64;
+    use crate::trust::{MemoryStore, TrustRecord};
+    use std::sync::Arc;
+
+    fn rec() -> TrustRecord {
+        TrustRecord {
+            client_fingerprint: [0xcd; 32],
+            streaming_secret: Secret64([1; 64]),
+            paired_at_unix: 5,
+        }
+    }
+
+    fn run_with(store: &Arc<MemoryStore>, c: Command) -> (u8, String, String) {
+        struct Shared(Arc<MemoryStore>);
+        impl SecretStore for Shared {
+            fn load(&self) -> Result<Option<TrustRecord>, StoreError> {
+                self.0.load()
+            }
+            fn save(&self, r: &TrustRecord) -> Result<(), StoreError> {
+                self.0.save(r)
+            }
+            fn delete(&self) -> Result<bool, StoreError> {
+                self.0.delete()
+            }
+        }
+        let s = Arc::clone(store);
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let code = execute(
+            &c,
+            &move || Ok(Box::new(Shared(Arc::clone(&s)))),
+            &mut o,
+            &mut e,
+        );
+        (
+            code,
+            String::from_utf8(o).unwrap(),
+            String::from_utf8(e).unwrap(),
+        )
+    }
+
+    #[test]
+    fn status_and_forget_follow_the_stored_state() {
+        let store = Arc::new(MemoryStore::default());
+        let (code, out, _) = run_with(&store, Command::Status);
+        assert_eq!(code, 0);
+        assert!(out.contains("Paired headset: none") && out.contains("not running"));
+        assert!(
+            run_with(&store, Command::Forget)
+                .1
+                .contains("nothing to remove")
+        );
+
+        store.save(&rec()).unwrap();
+        let (code, out, _) = run_with(&store, Command::Status);
+        assert_eq!(code, 0);
+        assert!(out.contains("yes (id cdcdcdcd)"));
+        assert!(
+            !out.contains(&"cd".repeat(8)),
+            "full fingerprint is never printed"
+        );
+
+        assert!(
+            run_with(&store, Command::Forget)
+                .1
+                .contains("Pairing removed")
+        );
+        assert!(run_with(&store, Command::Status).1.contains("none"));
+    }
+
+    #[test]
+    fn corrupt_or_unavailable_storage_is_an_error_not_success() {
+        let store = Arc::new(MemoryStore::default());
+        store.put_raw(vec![0; 3]);
+        let (code, out, err) = run_with(&store, Command::Status);
+        assert_eq!(code, EXIT_RUNTIME);
+        assert!(out.is_empty() && err.contains("unlink forget"));
+        // Forget clears the corrupt record.
+        assert_eq!(run_with(&store, Command::Forget).0, 0);
+
+        let (mut o, mut e) = (Vec::new(), Vec::new());
+        let code = execute(
+            &Command::Forget,
+            &|| Err(StoreError::Unavailable("no keyring".into())),
+            &mut o,
+            &mut e,
+        );
+        assert_eq!(code, EXIT_RUNTIME);
+        assert!(o.is_empty() && String::from_utf8(e).unwrap().contains("no keyring"));
     }
 }

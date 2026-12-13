@@ -34,10 +34,22 @@ fn bad_log_level_is_a_usage_error() {
 }
 
 #[test]
-fn status_is_honestly_not_implemented() {
-    let o = unlink(&["status"]);
+fn unimplemented_command_is_honest() {
+    let o = unlink(&["run"]);
     assert_eq!(o.status.code(), Some(3));
     assert!(o.stdout.is_empty());
+}
+
+#[test]
+fn unrecognized_store_choice_fails_clearly() {
+    let o = Command::new(env!("CARGO_BIN_EXE_unlink"))
+        .arg("status")
+        .env("UNLINK_STORE", "bogus")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(5));
+    assert!(o.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not recognized"));
 }
 
 #[test]
