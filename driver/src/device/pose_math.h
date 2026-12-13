@@ -46,16 +46,16 @@ inline vr::DriverPose_t invalid_pose() {
     return out;
 }
 
-// Button mapping (docs/driver-link.md). Bits not listed are ignored: the Meta button is
-// deliberately not exposed to SteamVR.
+// Button mapping (docs/driver-link.md). Bits not listed are ignored. `meta` is not given to
+// SteamVR: the driver uses it to show or hide the performance panel.
 struct HandMask {
-    uint32_t first, second, stick, menu, system;
+    uint32_t first, second, stick, menu, system, meta;
 };
 // Left: X, Y, stick, and the menu (three-lines) button 0x40000000, read from a hardware run; it is
 // also the system button so SteamVR opens its dashboard. Right: A, B, stick, and the Meta button
-// 0x01000000 as system (seen toggling on hardware).
-constexpr HandMask kLeftMask{0x100, 0x200, 0x400, 0x4000'0000, 0x4000'0000};
-constexpr HandMask kRightMask{0x1, 0x2, 0x4, 0, 0x0100'0000};
+// 0x01000000 (seen toggling on hardware), which toggles the performance panel.
+constexpr HandMask kLeftMask{0x100, 0x200, 0x400, 0x4000'0000, 0x4000'0000, 0};
+constexpr HandMask kRightMask{0x1, 0x2, 0x4, 0, 0, 0x0100'0000};
 
 // Recent head poses with the time the driver received each. SteamVR renders a picture with a pose
 // from before the picture is presented, so the pose echoed to the headset (which reprojects from

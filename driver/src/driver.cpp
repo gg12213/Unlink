@@ -18,6 +18,7 @@
 #include "device/pose_math.h"
 #include "link/link_client.h"
 #include "openvr_driver.h"
+#include "stats/stats_writer.h"
 #include "video/virtual_display.h"
 
 namespace {
@@ -253,6 +254,7 @@ public:
         set_bool(trigger_touch_, v_trigger_touch_, e.trigger > 0.02f);
     }
     void release_input() { update_input(ControllerEntry{}); }
+    bool meta_down() const { return mask_.meta && (last_pressed_ & mask_.meta) != 0; }
 
 private:
     unsigned hand_;
@@ -322,6 +324,8 @@ public:
         if (fps < 30 || fps > 144) fps = 72;
         uint32_t mbps = uint32_t(vr::VRSettings()->GetInt32("driver_unlink", "bitrate_mbps"));
         if (mbps < 5 || mbps > 500) mbps = 100;
+        fps_ = fps;
+        mbps_ = mbps;
 
         {
             // Picture size per eye, rounded to the encoder's 16-pixel blocks. The headset's panel is
@@ -365,6 +369,12 @@ public:
             link_.stop();
             return vr::VRInitError_Driver_Failed;
         }
+        if (stats_.start()) {
+            HMODULE self = nullptr;
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(&steady_ns), &self);
+            stats_.launch_overlay(self);
+        }
         redirect_ = std::make_unique<Redirect>(*display_, luid);
         // The redirect is registered before the headset, as the prototype required.
         if (!vr::VRServerDriverHost()->TrackedDeviceAdded("unlink-display-redirect",
@@ -387,6 +397,7 @@ public:
         if (pose_thread_.joinable()) pose_thread_.join();
         redirect_.reset();
         display_.reset();
+        stats_.stop();
         link_.stop();
         VR_CLEANUP_SERVER_DRIVER_CONTEXT();
     }
@@ -407,6 +418,7 @@ public:
             link_.send_haptic(msg);
         }
         report();
+        publish_stats();
     }
     bool ShouldBlockStandbyMode() override { return false; }
     void EnterStandby() override {}
@@ -468,11 +480,16 @@ private:
                     std::lock_guard<std::mutex> lock(head_mutex_);
                     head_ = t.head;
                     history_.push(int64_t(steady_ns()), t.head);
+                    pose_age_ms_.store(float(double(t.age_ns + held) / 1e6));
                 }
                 left_.Publish(shape(dev::to_driver_pose(t.left.pose, t.left.pose_valid, t.age_ns, held, left_.pitch()), left_motion_, t.left.pose.time_ns, t.left.pose_valid, controller_gain_));
                 right_.Publish(shape(dev::to_driver_pose(t.right.pose, t.right.pose_valid, t.age_ns, held, right_.pitch()), right_motion_, t.right.pose.time_ns, t.right.pose_valid, controller_gain_));
                 if (t.left.input_valid) left_.update_input(t.left); else left_.release_input();
                 if (t.right.input_valid) right_.update_input(t.right); else right_.release_input();
+                // The Meta button shows or hides the performance panel (on its press, not release).
+                const bool meta = right_.meta_down();
+                if (meta && !meta_was_down_ && stats_.data()) stats_.data()->show ^= 1u;
+                meta_was_down_ = meta;
             } else if (!fresh && !lost) {
                 lost = true;
                 have = false;
@@ -491,6 +508,43 @@ private:
             }
             Sleep(2);
         }
+    }
+
+    // Once a second: rates from counter differences, for the performance panel.
+    void publish_stats() {
+        auto* out = stats_.data();
+        if (!out || !display_) return;
+        const uint64_t now = steady_ns();
+        if (now - last_publish_ < 1'000'000'000ULL) return;
+        const double dt = double(now - last_publish_) / 1e9;
+        const bool first = last_publish_ == 0;
+        last_publish_ = now;
+        const auto s = display_->stats();
+        if (!first) {
+            const double sent = double(s.sent - prev_.sent), encoded = double(s.encoded - prev_.encoded);
+            out->present_fps = float(double(s.presents - prev_.presents) / dt);
+            out->sent_fps = float(sent / dt);
+            out->mbps = float(double(s.bytes - prev_.bytes) * 8.0 / dt / 1e6);
+            out->frame_kb = sent > 0 ? float(double(s.bytes - prev_.bytes) / sent / 1000.0) : 0.f;
+            out->encode_ms = encoded > 0 ? float(double(s.encode_ns - prev_.encode_ns) / encoded / 1e6) : 0.f;
+            for (int i = 0; i + 1 < ulnk::stats::kHistory; ++i) {
+                out->mbps_history[i] = out->mbps_history[i + 1];
+                out->fps_history[i] = out->fps_history[i + 1];
+            }
+            out->mbps_history[ulnk::stats::kHistory - 1] = out->mbps;
+            out->fps_history[ulnk::stats::kHistory - 1] = out->present_fps;
+        }
+        prev_ = s;
+        out->pose_age_ms = pose_age_ms_.load();
+        out->dropped = s.dropped;
+        out->failed = s.failed;
+        out->connected = link_.connected() ? 1u : 0u;
+        out->eye_w = s.width / 2;
+        out->eye_h = s.height;
+        out->fps_target = fps_;
+        out->bitrate_target_kbps = mbps_ * 1000u;
+        std::snprintf(out->encoder, sizeof(out->encoder), "%s", display_->encoder_name().c_str());
+        out->sequence += 1;
     }
 
     void report() {
@@ -519,6 +573,12 @@ private:
     std::thread pose_thread_;
     std::atomic<bool> running_{false};
     std::mutex head_mutex_;
+    ulnk::stats::Publisher stats_;
+    ulnk::video::VirtualDisplay::Stats prev_{};
+    uint64_t last_publish_ = 0;
+    uint32_t fps_ = 72, mbps_ = 100;
+    std::atomic<float> pose_age_ms_{0.f};
+    bool meta_was_down_ = false;
     dev::HeadHistory history_;
     float render_pose_age_ms_ = 8.f;
     ulnk::link::HeadEntry head_;

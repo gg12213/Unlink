@@ -177,6 +177,10 @@ bool VirtualDisplay::ensure_encoder(const D3D11_TEXTURE2D_DESC& desc) {
     params.min_qp = min_qp_;
     std::string reason;
     encoder_ = make_encoder(device_.Get(), params, reason);
+    {
+        std::lock_guard<std::mutex> lock(name_mutex_);
+        name_ = encoder_ ? encoder_->name() : "";
+    }
     char line[160];
     if (encoder_) {
         std::snprintf(line, sizeof(line), "Unlink encoder %s ready at %ux%u.", encoder_->name(),
@@ -226,7 +230,10 @@ void VirtualDisplay::worker() {
             }
             EncodedFrame out;
             std::string error;
-            if (encoder_->encode(slot->texture.Get(), need_keyframe_, out, error)) {
+            const uint64_t encode_started = now_ns();
+            const bool encoded_ok = encoder_->encode(slot->texture.Get(), need_keyframe_, out, error);
+            encode_ns_ += now_ns() - encode_started;
+            if (encoded_ok) {
                 ++encoded_;
                 link::FrameMsg frame;
                 frame.id = slot->frame_id;
@@ -256,7 +263,8 @@ void VirtualDisplay::worker() {
 
 VirtualDisplay::Stats VirtualDisplay::stats() const {
     return {presents_.load(), copied_.load(), encoded_.load(), sent_.load(),
-            dropped_.load(),  failed_.load(), bytes_.load(),  width_.load(),   height_.load(), format_.load()};
+            dropped_.load(),  failed_.load(), bytes_.load(),  width_.load(),   height_.load(), format_.load(),
+            encode_ns_.load()};
 }
 
 void VirtualDisplay::WaitForPresent() {

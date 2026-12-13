@@ -77,7 +77,7 @@ int main() {
         m.apply(a, int64_t(40) * 10'000'000 + 500'000'000);
         CHECK(std::fabs(a.vecVelocity[0] - speed) < 1e-9);
     }
-    CHECK(kLeftMask.system != 0 && kRightMask.system == 0x01000000);
+    CHECK(kLeftMask.system != 0 && kRightMask.system == 0 && kRightMask.meta == 0x01000000 && kLeftMask.meta == 0);
     {
         ulnk::device::HeadHistory h;
         CHECK(!h.at(100).valid);

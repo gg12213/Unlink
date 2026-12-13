@@ -20,6 +20,27 @@ add_test(NAME codec_test COMMAND codec_test)
 add_test(NAME pose_math_test COMMAND pose_math_test)
 add_test(NAME target_test COMMAND target_test)
 
+# The performance panel, drawn by a small overlay application the driver starts. The import
+# library for SteamVR's openvr_api.dll is generated from a list of its exports, so no binary is
+# kept in the repository; the DLL itself is found in SteamVR's folder at run time.
+add_library(overlay_render STATIC overlay/overlay_render.cpp)
+target_include_directories(overlay_render PUBLIC src overlay)
+target_link_libraries(overlay_render PUBLIC gdi32 user32)
+add_executable(overlay_render_test tests/overlay_render_test.cpp)
+target_link_libraries(overlay_render_test PRIVATE overlay_render)
+add_test(NAME overlay_render_test COMMAND overlay_render_test)
+
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/openvr_api.lib
+  COMMAND ${CMAKE_AR} /nologo /def:${CMAKE_CURRENT_SOURCE_DIR}/overlay/openvr_api.def /machine:x64
+          /out:${CMAKE_CURRENT_BINARY_DIR}/openvr_api.lib
+  DEPENDS overlay/openvr_api.def VERBATIM)
+add_custom_target(openvr_api_lib DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/openvr_api.lib)
+add_executable(unlink_overlay WIN32 overlay/overlay_main.cpp)
+add_dependencies(unlink_overlay openvr_api_lib)
+target_include_directories(unlink_overlay SYSTEM PRIVATE include)
+target_link_libraries(unlink_overlay PRIVATE overlay_render ${CMAKE_CURRENT_BINARY_DIR}/openvr_api.lib delayimp)
+target_link_options(unlink_overlay PRIVATE /DELAYLOAD:openvr_api.dll)
+
 # The driver itself: SteamVR loads driver_unlink.dll from <package>/bin/win64.
 add_library(driver_unlink SHARED
   src/driver.cpp
@@ -37,7 +58,7 @@ set_target_properties(driver_unlink PROPERTIES PREFIX "")
 
 # `cmake --install build --config Release --prefix <dir>` lays out a package SteamVR can load
 # with `vrpathreg adddriver <dir>/unlink`.
-install(TARGETS driver_unlink RUNTIME DESTINATION unlink/bin/win64)
+install(TARGETS driver_unlink unlink_overlay RUNTIME DESTINATION unlink/bin/win64)
 install(DIRECTORY manifest/ DESTINATION unlink)
 
 # Run by crates/unlink-server/tests/cpp_interop.rs against the real Rust listener (not a ctest:

@@ -16,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unordered_map>
 
@@ -44,7 +45,12 @@ public:
     struct Stats {
         uint64_t presents = 0, copied = 0, encoded = 0, sent = 0, dropped = 0, failed = 0, bytes = 0;
         uint32_t width = 0, height = 0, format = 0;
+        uint64_t encode_ns = 0;  // total time spent in the encoder
     };
+    std::string encoder_name() const {
+        std::lock_guard<std::mutex> lock(name_mutex_);
+        return name_;
+    }
     Stats stats() const;
     // Call before Prepare().
     void set_encoder_options(bool intra_only, uint32_t min_qp) {
@@ -82,6 +88,9 @@ private:
     std::atomic<bool> stop_{false};
 
     std::unique_ptr<FrameEncoder> encoder_;
+    mutable std::mutex name_mutex_;
+    std::string name_;
+    std::atomic<uint64_t> encode_ns_{0};
     bool encoder_tried_ = false;
     uint32_t encoder_w_ = 0, encoder_h_ = 0;
     bool config_sent_ = false;
