@@ -33,6 +33,7 @@ milestone needs them. Docs in `docs/` here are the public sanitized subset.
 
 - `crates/unlink-proto`: pure, I/O-free wire codecs (transport frames, encrypted slice
   envelope, control-message prefix, confirmation-code math). No sockets, clocks or logging.
+- `crates/unlink-tls`: sans-IO TLS 1.2 server for the pairing channel (no sockets or files; entropy injected).
 - `crates/unlink-server`: the `unlink` CLI. Unimplemented commands exit 3 with an
   explicit error; they must never print success.
 
@@ -66,4 +67,5 @@ Milestone 2 (done): single-segment Cap'n Proto reader/builder and typed pairing 
 Milestone 3 (done): mDNS codec (`unlink-proto::mdns`), the PC-side Air Link advertisement responder, and `unlink advertise` (diagnostic; the PC advertises, headsets do not, so `devices` stays unimplemented).
 Milestone 4 (done): pure pairing state machine (`pairing_machine.rs`): injected clock, per-stage timeouts, terminal-state idempotence, certificate-mismatch vs timeout distinction. Its code-display/confirmation gating is an assumption pending a live run.
 Milestone 5 (done): trust record + credential store (`trust.rs`): OS storage via `keyring` (Windows Credential Manager verified by an ignored real-store test; Linux Secret Service untested), opt-in unencrypted 0600 file fallback (`UNLINK_STORE=file`, Unix, untested here), `unlink status` / `unlink forget`.
-Next: TLS listener driver (encode outgoing messages, InviteOk template rule), reconnect/backoff, streaming-session states, CI workflows.
+Milestone 6 (done): `unlink-tls`, a sans-IO TLS 1.2 server for the one suite the headset uses (RSA-AES256-GCM-SHA384, EMS mandatory, client cert verified, TOFU fingerprint). Verified against `openssl s_client` (skipped if OpenSSL is absent), not a headset. Split-socket routing and the exact official ServerHello/CertificateRequest bytes (sigalgs, ticket) are unverified.
+Next: server certificate generation + private-key storage, the socket driver that routes the two sockets into `ServerHandshake`, wiring pairing machine + `unlink pair`, InviteOk template rule, reconnect/backoff, CI workflows.

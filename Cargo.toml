@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/unlink-proto", "crates/unlink-server"]
+members = ["crates/unlink-proto", "crates/unlink-server", "crates/unlink-tls"]
 
 [workspace.package]
 edition = "2024"
