@@ -1,0 +1,57 @@
+name: package
+
+# Manual only. Builds the CLI and uploads it as a build artifact after
+# re-running the privacy scan on the tree and on the produced files.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package:
+    name: package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Privacy scan
+        shell: bash
+        run: bash scripts/privacy-scan.sh
+      - name: Toolchain
+        shell: bash
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build
+        shell: bash
+        # Remap build-machine paths so they are not embedded in the binary.
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$PWD=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup"
+          cargo build --release --locked -p unlink-server
+      - name: Stage
+        shell: bash
+        run: |
+          mkdir dist
+          cp target/release/unlink* dist/ 2>/dev/null || true
+          rm -f dist/*.d dist/*.pdb
+          cp LICENSE dist/
+          ls -l dist
+      - name: Scan the build output for private material
+        shell: bash
+        # Embedded build paths would reveal account-specific locations.
+        run: |
+          if grep -rIlaE '[A-Za-z]:\\Users\\|/home/[a-z]|/Users/[A-Za-z]' dist/unlink* ; then
+            echo "build output contains account-specific paths" >&2; exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unlink-${{ matrix.os }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
