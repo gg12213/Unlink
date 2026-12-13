@@ -243,6 +243,15 @@ private:
         set_codec(CODECAPI_AVLowLatencyMode, VT_BOOL, 1);
         set_codec(CODECAPI_AVEncCommonRateControlMode, VT_UI4, eAVEncCommonRateControlMode_CBR);
         set_codec(CODECAPI_AVEncCommonMeanBitRate, VT_UI4, params_.bitrate_kbps * 1000u);
+        // Bound the rate-control buffer so one frame cannot exceed what a single slice frame can
+        // carry (262,140 bytes = 2.09 Mbit). Best effort: the encoder may ignore it.
+        {
+            const unsigned fps = params_.fps ? params_.fps : 72;
+            const unsigned long long per_frame = params_.bitrate_kbps * 1000ull / fps;
+            const unsigned long long cap = 1900000ull;
+            set_codec(CODECAPI_AVEncCommonBufferSize, VT_UI4,
+                      static_cast<unsigned>(per_frame * 14 / 10 < cap ? per_frame * 14 / 10 : cap));
+        }
         set_codec(CODECAPI_AVEncMPVGOPSize, VT_UI4, (params_.fps ? params_.fps : 72) * 3600u);
         set_codec(CODECAPI_AVEncMPVDefaultBPictureCount, VT_UI4, 0);
 

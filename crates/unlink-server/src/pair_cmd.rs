@@ -482,6 +482,12 @@ fn serve_launch(
             Notice::MeshSent => {
                 let _ = writeln!(o, "Launch: mesh sent; pictures follow.");
             }
+            Notice::FrameTooLarge { len } => {
+                let _ = writeln!(
+                    o,
+                    "Video: a picture of {len} bytes is over the 262140-byte frame limit and was skipped (large frames are not supported yet; lower the bitrate)."
+                );
+            }
             Notice::Input {
                 device,
                 pressed,

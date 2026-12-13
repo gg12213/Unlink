@@ -138,6 +138,10 @@ impl DriverFeed {
             }
             Notice::Reached(Stage::Established) => self.set_state(LinkState::Starting),
             Notice::StillImageSent => self.set_state(LinkState::Streaming),
+            Notice::FrameTooLarge { .. } => {
+                // Ask for a fresh keyframe so the stream can recover after a skipped one.
+                self.link.send(Message::KeyframeRequest);
+            }
             Notice::Failed(_) => self.set_state(LinkState::Disconnected),
             _ => {}
         }

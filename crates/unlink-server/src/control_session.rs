@@ -127,6 +127,11 @@ pub enum Notice {
     StillImageSent,
     /// The rectification mesh was written; repeated frames follow.
     MeshSent,
+    /// A picture was too large for one slice frame and was not sent (`len` is the picture size).
+    /// Reported for the 1st, 2nd, 4th, 8th... drop only.
+    FrameTooLarge {
+        len: usize,
+    },
     /// A fresh tracking snapshot for the driver (at most every 4 ms).
     Tracking(Box<unlink_proto::driver_link::Tracking>),
     /// The test tone started.
@@ -287,6 +292,7 @@ pub struct ControlSession {
     source: Option<FrameSource>,
     video_due: Option<u64>,
     video_started: bool,
+    dropped_frames: u64,
     frame_index: u64,
     slice_seq: u32,
     next_frame_at: u64,
@@ -343,6 +349,7 @@ impl ControlSession {
             source: None,
             video_due: None,
             video_started: false,
+            dropped_frames: 0,
             frame_index: 0,
             slice_seq: 0,
             next_frame_at: 0,
@@ -897,6 +904,15 @@ impl ControlSession {
                     out.notices.push(Notice::StillImageSent);
                     out.notices.push(Notice::MeshSent);
                 }
+            }
+            Err(unlink_proto::error::ProtoError::PayloadTooLarge { len, .. }) => {
+                // One slice frame holds at most 262,140 bytes. Skip the picture and keep the
+                // session: the headset sees a repeat of the last one.
+                self.dropped_frames += 1;
+                if self.dropped_frames.is_power_of_two() {
+                    out.notices.push(Notice::FrameTooLarge { len });
+                }
+                self.next_frame_at = now.saturating_add(self.frame_interval_ns);
             }
             Err(e) => {
                 let stage = self.stage;
@@ -1552,6 +1568,51 @@ mod tests {
         assert!(
             s.tick(now + 10 * MS).to_peer.is_empty(),
             "not before the next frame"
+        );
+    }
+
+    #[test]
+    fn a_picture_over_the_frame_limit_is_skipped_and_the_session_survives() {
+        let secret = [7u8; 64];
+        let key = media::media_key(&secret);
+        let mut n = 0u8;
+        let source: Box<dyn FnMut() -> Option<Picture> + Send> = Box::new(move || {
+            n += 1;
+            let len = if n == 1 { 300_000 } else { 16 };
+            Some(Picture::new(Image {
+                config: tiny_image().config,
+                video: vec![n; len],
+            }))
+        });
+        let mut s = ControlSession::new(Timeouts::default(), 0).with_media(Media {
+            key: media::media_key(&secret),
+            video: Video::Live(source),
+            fps: 30,
+            tone: false,
+        });
+        let sent = handshake(&mut s);
+        let origin = probe_origin(&sent);
+        s.on_bytes(20 * MS, &quest(4, MessageType::Echo, vec![]));
+        let theirs = origin + 5 * MS as i64;
+        s.on_bytes(25 * MS, &echo_reply(1, origin, theirs, theirs));
+        s.on_bytes(30 * MS, &headset_offer(0));
+        let mut now = 2030 * MS;
+        let out = s.tick(now);
+        assert!(out.to_peer.is_empty(), "nothing partial is written");
+        assert!(
+            out.notices
+                .iter()
+                .any(|n| matches!(n, Notice::FrameTooLarge { len } if *len >= 300_000)),
+            "{:?}",
+            out.notices
+        );
+        assert!(s.failure().is_none(), "the session is still up");
+        now += 34 * MS;
+        let frames = decrypt_slices(&topic_frames(&s.tick(now).to_peer), &key);
+        assert_eq!(
+            frames.len(),
+            4,
+            "the next small picture goes out as a first frame"
         );
     }
 
