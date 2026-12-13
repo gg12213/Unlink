@@ -1,0 +1,243 @@
+#include "video/virtual_display.h"
+
+#include <cstring>
+
+namespace ulnk::video {
+
+VirtualDisplay::VirtualDisplay(link::LinkClient& link, std::function<link::HeadEntry()> head_for_frame,
+                               uint32_t fps, uint32_t bitrate_kbps, LogFn log)
+    : link_(link),
+      head_for_frame_(std::move(head_for_frame)),
+      fps_(fps ? fps : 72),
+      bitrate_kbps_(bitrate_kbps),
+      log_(std::move(log)),
+      interval_ns_(1000000000ULL / (fps ? fps : 72)) {
+    QueryPerformanceFrequency(&frequency_);
+    if (frequency_.QuadPart) epoch_ = now_ns();
+    pace_timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                         TIMER_ALL_ACCESS);
+}
+
+VirtualDisplay::~VirtualDisplay() {
+    stop_ = true;
+    if (worker_.joinable()) worker_.join();
+    if (pace_timer_) CloseHandle(pace_timer_);
+}
+
+uint64_t VirtualDisplay::now_ns() const {
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    return uint64_t(counter.QuadPart / frequency_.QuadPart) * 1000000000ULL +
+           uint64_t(counter.QuadPart % frequency_.QuadPart) * 1000000000ULL / uint64_t(frequency_.QuadPart);
+}
+
+bool VirtualDisplay::Prepare(uint64_t& luid) {
+    if (!frequency_.QuadPart) return false;
+    if (!device_) {
+        D3D_FEATURE_LEVEL level;
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                     D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                     nullptr, 0, D3D11_SDK_VERSION, &device_, &level, &context_)))
+            return false;
+        // Present() copies and the worker encodes on the same device.
+        Com<ID3D10Multithread> multithread;
+        if (SUCCEEDED(device_.As(&multithread))) multithread->SetMultithreadProtected(TRUE);
+    }
+    Com<IDXGIDevice> dxgi;
+    Com<IDXGIAdapter> adapter;
+    DXGI_ADAPTER_DESC desc{};
+    if (FAILED(device_.As(&dxgi)) || FAILED(dxgi->GetAdapter(&adapter)) || FAILED(adapter->GetDesc(&desc)))
+        return false;
+    static_assert(sizeof(luid) == sizeof(desc.AdapterLuid), "LUID size");
+    std::memcpy(&luid, &desc.AdapterLuid, sizeof(luid));
+    if (!worker_.joinable()) worker_ = std::thread(&VirtualDisplay::worker, this);
+    return true;
+}
+
+void VirtualDisplay::Present(const vr::PresentInfo_t* info, uint32_t info_size) {
+    ++presents_;
+    if (!info || info_size < sizeof(vr::PresentInfo_t) || !device_) {
+        ++failed_;
+        return;
+    }
+    // A busy worker costs a frame, never a stall.
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        ++dropped_;
+        return;
+    }
+    Slot* slot = nullptr;
+    for (auto& candidate : slots_)
+        if (candidate.state == State::Free) {
+            slot = &candidate;
+            break;
+        }
+    if (!slot) {
+        ++dropped_;
+        return;
+    }
+    const uint64_t key = static_cast<uint64_t>(info->backbufferTextureHandle);
+    auto it = shared_.find(key);
+    if (it == shared_.end()) {
+        Com<ID3D11Texture2D> texture;
+        if (FAILED(device_->OpenSharedResource(reinterpret_cast<HANDLE>(uintptr_t(key)),
+                                               IID_PPV_ARGS(&texture)))) {
+            ++failed_;
+            return;
+        }
+        it = shared_.emplace(key, texture).first;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    it->second->GetDesc(&desc);
+    if (!desc.Width || !desc.Height || desc.SampleDesc.Count != 1 || desc.ArraySize != 1 ||
+        desc.MipLevels != 1) {
+        ++failed_;
+        return;
+    }
+    width_ = desc.Width;
+    height_ = desc.Height;
+    if (!slot->texture || slot->desc.Width != desc.Width || slot->desc.Height != desc.Height ||
+        slot->desc.Format != desc.Format) {
+        slot->texture.Reset();
+        slot->desc = desc;
+        slot->desc.Usage = D3D11_USAGE_DEFAULT;
+        slot->desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        slot->desc.CPUAccessFlags = 0;
+        slot->desc.MiscFlags = 0;
+        if (FAILED(device_->CreateTexture2D(&slot->desc, nullptr, &slot->texture))) {
+            ++failed_;
+            return;
+        }
+    }
+    Com<IDXGIKeyedMutex> keyed;
+    if (FAILED(it->second.As(&keyed)) || keyed->AcquireSync(0, 0) != S_OK) {
+        ++dropped_;
+        return;
+    }
+    context_->CopyResource(slot->texture.Get(), it->second.Get());
+    keyed->ReleaseSync(0);
+    slot->frame_id = info->nFrameId;
+    slot->pose = head_for_frame_ ? head_for_frame_() : link::HeadEntry{};
+    slot->order = ++order_;
+    slot->state = State::Pending;
+    ++copied_;
+}
+
+bool VirtualDisplay::ensure_encoder(const D3D11_TEXTURE2D_DESC& desc) {
+    if (encoder_ && encoder_w_ == desc.Width && encoder_h_ == desc.Height) return true;
+    if (encoder_tried_ && encoder_w_ == desc.Width && encoder_h_ == desc.Height) return false;
+    encoder_.reset();
+    encoder_tried_ = true;
+    encoder_w_ = desc.Width;
+    encoder_h_ = desc.Height;
+    config_sent_ = false;
+    need_keyframe_ = true;
+    EncoderParams params;
+    params.width = desc.Width;
+    params.height = desc.Height;
+    params.fps = fps_;
+    params.bitrate_kbps = bitrate_kbps_;
+    std::string reason;
+    encoder_ = make_encoder(device_.Get(), params, reason);
+    char line[160];
+    if (encoder_) {
+        std::snprintf(line, sizeof(line), "Unlink encoder %s ready at %ux%u.", encoder_->name(),
+                      desc.Width, desc.Height);
+    } else {
+        std::snprintf(line, sizeof(line), "Unlink has no encoder: %s. Frames are dropped.", reason.c_str());
+    }
+    if (log_) log_(line);
+    return encoder_ != nullptr;
+}
+
+void VirtualDisplay::worker() {
+    while (!stop_.load()) {
+        Slot* slot = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto& candidate : slots_)
+                if (candidate.state == State::Pending && (!slot || candidate.order > slot->order))
+                    slot = &candidate;
+            if (slot) {
+                slot->state = State::Encoding;
+                // Anything older than the newest ready frame is obsolete.
+                for (auto& older : slots_)
+                    if (older.state == State::Pending && older.order < slot->order) {
+                        older.state = State::Free;
+                        ++dropped_;
+                    }
+            }
+        }
+        if (!slot) {
+            Sleep(1);
+            continue;
+        }
+        if (link_.take_keyframe_request()) need_keyframe_ = true;
+        if (link_.connected() && ensure_encoder(slot->desc)) {
+            if (!config_sent_) {
+                link::StreamConfigMsg config;
+                config.width = slot->desc.Width;
+                config.height = slot->desc.Height;
+                config.fps_milli = fps_ * 1000;
+                config.bitrate_kbps = bitrate_kbps_;
+                config_sent_ = link_.send_config(config);
+            }
+            EncodedFrame out;
+            std::string error;
+            if (encoder_->encode(slot->texture.Get(), need_keyframe_, out, error)) {
+                ++encoded_;
+                link::FrameMsg frame;
+                frame.id = slot->frame_id;
+                frame.keyframe = out.keyframe;
+                frame.render_pose = slot->pose;
+                frame.data = out.data.data();
+                frame.size = uint32_t(out.data.size());
+                if (link_.send_frame(frame)) {
+                    ++sent_;
+                    if (out.keyframe) need_keyframe_ = false;
+                } else {
+                    ++dropped_;
+                    need_keyframe_ = true;  // the next picture may reference a dropped one
+                }
+            } else if (!error.empty()) {
+                ++failed_;
+                if (log_) log_("Unlink encoder error.");
+            }
+        } else {
+            ++dropped_;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        slot->state = State::Free;
+    }
+}
+
+VirtualDisplay::Stats VirtualDisplay::stats() const {
+    return {presents_.load(), copied_.load(), encoded_.load(), sent_.load(),
+            dropped_.load(),  failed_.load(), width_.load(),   height_.load()};
+}
+
+void VirtualDisplay::WaitForPresent() {
+    if (!epoch_ || !frequency_.QuadPart) return;
+    const uint64_t elapsed = now_ns() - epoch_;
+    const uint64_t target = epoch_ + elapsed - elapsed % interval_ns_ + interval_ns_;
+    while (true) {
+        const uint64_t now = now_ns();
+        if (now >= target) break;
+        LARGE_INTEGER due{};
+        due.QuadPart = -static_cast<LONGLONG>((target - now + 99) / 100);
+        if (!pace_timer_ || !SetWaitableTimer(pace_timer_, &due, 0, nullptr, nullptr, FALSE))
+            Sleep(1);
+        else
+            WaitForSingleObject(pace_timer_, INFINITE);
+    }
+}
+
+bool VirtualDisplay::GetTimeSinceLastVsync(float* elapsed, uint64_t* count) {
+    if (!epoch_ || !elapsed || !count) return false;
+    const uint64_t delta = now_ns() - epoch_;
+    *elapsed = float(double(delta % interval_ns_) / 1e9);
+    *count = delta / interval_ns_;
+    return true;
+}
+
+}  // namespace ulnk::video

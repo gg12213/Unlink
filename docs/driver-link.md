@@ -1,7 +1,8 @@
 # Driver link: the local interface between the server and the SteamVR driver
 
 Status: **design, a tested codec** (`unlink-proto::driver_link`), the server-side listener and bridge (`unlink pair|run --driver-link`, `driver_link_io.rs`, `driver_feed.rs`), tested against a fake driver on loopback.
-No driver implements it yet and it has never run against a headset. It is a private loopback
+The C++ client in `driver/` (`driver/src/link/`) speaks it and is tested against the real listener.
+No driver has run in SteamVR yet and it has never run against a headset. It is a private loopback
 protocol, unrelated to the headset's wire format.
 
 ## Division of work

@@ -1,0 +1,443 @@
+// Unlink SteamVR driver: the OpenVR device model. It owns no network protocol of its own; the
+// Unlink server (Rust) talks to the headset and this driver talks to the server over the
+// loopback driver link (docs/driver-link.md). Capture and GPU encoding live in video/.
+//
+// Verification status: builds; the pure codec and pose math are unit tested. NOT yet loaded by
+// SteamVR with this code, and never run against the server or a headset.
+#include <Windows.h>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <thread>
+
+#include "device/pose_math.h"
+#include "link/link_client.h"
+#include "openvr_driver.h"
+#include "video/virtual_display.h"
+
+namespace {
+
+using ulnk::link::ControllerEntry;
+using ulnk::link::LinkClient;
+using ulnk::link::LinkSnapshot;
+namespace dev = ulnk::device;
+
+constexpr uint64_t kStaleNs = 500'000'000ULL;  // tracking older than this is "lost"
+
+uint64_t steady_ns() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count());
+}
+
+void log(const char* message) { vr::VRDriverLog()->Log(message); }
+
+// ---- HMD display geometry --------------------------------------------------------------
+
+// Placeholder geometry: not calibrated for any headset (see docs/steamvr/01-registration.md).
+class Display final : public vr::IVRDisplayComponent {
+public:
+    void GetWindowBounds(int32_t* x, int32_t* y, uint32_t* w, uint32_t* h) override {
+        *x = 0;
+        *y = 0;
+        *w = 1920;
+        *h = 1088;
+    }
+    bool IsDisplayOnDesktop() override { return false; }
+    bool IsDisplayRealDisplay() override { return false; }
+    void GetRecommendedRenderTargetSize(uint32_t* w, uint32_t* h) override {
+        *w = 960;
+        *h = 1088;
+    }
+    void GetEyeOutputViewport(vr::EVREye eye, uint32_t* x, uint32_t* y, uint32_t* w, uint32_t* h) override {
+        *x = eye == vr::Eye_Left ? 0 : 960;
+        *y = 0;
+        *w = 960;
+        *h = 1088;
+    }
+    void GetProjectionRaw(vr::EVREye, float* l, float* r, float* t, float* b) override {
+        *l = -1.428148f;
+        *r = 1.428148f;
+        *t = -1.110613f;
+        *b = 1.110613f;
+    }
+    vr::DistortionCoordinates_t ComputeDistortion(vr::EVREye, float u, float v) override {
+        vr::DistortionCoordinates_t out{};
+        for (auto* channel : {out.rfRed, out.rfGreen, out.rfBlue}) {
+            channel[0] = u;
+            channel[1] = v;
+        }
+        return out;
+    }
+    bool ComputeInverseDistortion(vr::HmdVector2_t* out, vr::EVREye, uint32_t, float u, float v) override {
+        out->v[0] = u;
+        out->v[1] = v;
+        return true;
+    }
+};
+
+// ---- Devices -------------------------------------------------------------------------
+
+class Device : public vr::ITrackedDeviceServerDriver {
+public:
+    uint32_t index() const { return index_.load(); }
+    bool active() const { return index_.load() != vr::k_unTrackedDeviceIndexInvalid; }
+    void EnterStandby() override {}
+    void DebugRequest(const char*, char* response, uint32_t length) override {
+        if (response && length) response[0] = '\0';
+    }
+    vr::DriverPose_t GetPose() override {
+        std::lock_guard<std::mutex> lock(pose_mutex_);
+        return pose_;
+    }
+    void Publish(const vr::DriverPose_t& pose) {
+        if (!active()) return;
+        {
+            std::lock_guard<std::mutex> lock(pose_mutex_);
+            pose_ = pose;
+        }
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(index(), pose, sizeof(pose));
+    }
+
+protected:
+    std::atomic<uint32_t> index_{vr::k_unTrackedDeviceIndexInvalid};
+    std::mutex pose_mutex_;
+    vr::DriverPose_t pose_ = dev::invalid_pose();
+};
+
+class Headset final : public Device {
+public:
+    vr::EVRInitError Activate(uint32_t index) override {
+        index_ = index;
+        auto c = vr::VRProperties()->TrackedDeviceToPropertyContainer(index);
+        auto* p = vr::VRProperties();
+        p->SetStringProperty(c, vr::Prop_TrackingSystemName_String, "unlink");
+        p->SetStringProperty(c, vr::Prop_ModelNumber_String, "Unlink Headset");
+        p->SetStringProperty(c, vr::Prop_ManufacturerName_String, "Unlink");
+        p->SetStringProperty(c, vr::Prop_NamedIconPathDeviceReady_String, "{oculus}/icons/quest_headset_ready.png");
+        p->SetStringProperty(c, vr::Prop_NamedIconPathDeviceOff_String, "{oculus}/icons/quest_headset_off.png");
+        p->SetStringProperty(c, vr::Prop_NamedIconPathDeviceSearching_String,
+                             "{oculus}/icons/quest_headset_searching.gif");
+        p->SetFloatProperty(c, vr::Prop_UserIpdMeters_Float, 0.064f);
+        p->SetFloatProperty(c, vr::Prop_DisplayFrequency_Float, 72.0f);
+        p->SetBoolProperty(c, vr::Prop_IsOnDesktop_Bool, false);
+        log("Unlink headset activated.");
+        return vr::VRInitError_None;
+    }
+    void Deactivate() override { index_ = vr::k_unTrackedDeviceIndexInvalid; }
+    void* GetComponent(const char* name) override {
+        return name && std::strcmp(name, vr::IVRDisplayComponent_Version) == 0 ? &display_ : nullptr;
+    }
+
+private:
+    Display display_;
+};
+
+class Controller final : public Device {
+public:
+    explicit Controller(unsigned hand) : hand_(hand), mask_(hand == 0 ? dev::kLeftMask : dev::kRightMask) {}
+
+    vr::EVRInitError Activate(uint32_t index) override {
+        index_ = index;
+        vr::EVRSettingsError err = vr::VRSettingsError_None;
+        const char* key = hand_ == 0 ? "controller_pitch_left_degrees" : "controller_pitch_right_degrees";
+        const float pitch = vr::VRSettings()->GetFloat("driver_unlink", key, &err);
+        pitch_ = err == vr::VRSettingsError_None && std::isfinite(pitch) && std::fabs(pitch) <= 180 ? pitch : 0.0;
+
+        auto* p = vr::VRProperties();
+        auto c = p->TrackedDeviceToPropertyContainer(index);
+        const bool left = hand_ == 0;
+        p->SetStringProperty(c, vr::Prop_TrackingSystemName_String, "unlink");
+        p->SetStringProperty(c, vr::Prop_ModelNumber_String, "Unlink Controller");
+        p->SetStringProperty(c, vr::Prop_ManufacturerName_String, "Unlink");
+        p->SetStringProperty(c, vr::Prop_ControllerType_String, "unlink_controller");
+        p->SetStringProperty(c, vr::Prop_RenderModelName_String,
+                             left ? "oculus_quest_plus_controller_left" : "oculus_quest_plus_controller_right");
+        p->SetStringProperty(c, vr::Prop_InputProfilePath_String, "{unlink}/input/unlink_controller_profile.json");
+        p->SetStringProperty(c, vr::Prop_NamedIconPathDeviceReady_String,
+                             left ? "{oculus}/icons/rifts_left_controller_ready.png"
+                                  : "{oculus}/icons/rifts_right_controller_ready.png");
+        p->SetStringProperty(c, vr::Prop_NamedIconPathDeviceOff_String,
+                             left ? "{oculus}/icons/rifts_left_controller_off.png"
+                                  : "{oculus}/icons/rifts_right_controller_off.png");
+        p->SetStringProperty(c, vr::Prop_NamedIconPathDeviceSearching_String,
+                             left ? "{oculus}/icons/rifts_left_controller_searching.gif"
+                                  : "{oculus}/icons/rifts_right_controller_searching.gif");
+        p->SetInt32Property(c, vr::Prop_ControllerRoleHint_Int32,
+                            left ? vr::TrackedControllerRole_LeftHand : vr::TrackedControllerRole_RightHand);
+
+        auto* in = vr::VRDriverInput();
+        in->CreateHapticComponent(c, "/output/haptic", &haptic_);
+        in->CreateBooleanComponent(c, left ? "/input/x/click" : "/input/a/click", &first_);
+        in->CreateBooleanComponent(c, left ? "/input/y/click" : "/input/b/click", &second_);
+        in->CreateBooleanComponent(c, "/input/joystick/click", &stick_click_);
+        // Application menu only: the Meta/system button is deliberately not exposed to SteamVR.
+        if (left) in->CreateBooleanComponent(c, "/input/application_menu/click", &menu_);
+        in->CreateScalarComponent(c, "/input/joystick/x", &stick_x_, vr::VRScalarType_Absolute,
+                                  vr::VRScalarUnits_NormalizedTwoSided);
+        in->CreateScalarComponent(c, "/input/joystick/y", &stick_y_, vr::VRScalarType_Absolute,
+                                  vr::VRScalarUnits_NormalizedTwoSided);
+        in->CreateScalarComponent(c, "/input/grip/value", &grip_, vr::VRScalarType_Absolute,
+                                  vr::VRScalarUnits_NormalizedOneSided);
+        in->CreateScalarComponent(c, "/input/trigger/value", &trigger_value_, vr::VRScalarType_Absolute,
+                                  vr::VRScalarUnits_NormalizedOneSided);
+        in->CreateBooleanComponent(c, "/input/trigger/click", &trigger_click_);
+        in->CreateBooleanComponent(c, "/input/trigger/touch", &trigger_touch_);
+        log(left ? "Unlink left controller activated." : "Unlink right controller activated.");
+        return vr::VRInitError_None;
+    }
+    void Deactivate() override {
+        index_ = vr::k_unTrackedDeviceIndexInvalid;
+        haptic_ = first_ = second_ = stick_click_ = menu_ = stick_x_ = stick_y_ = grip_ = trigger_value_ =
+            trigger_click_ = trigger_touch_ = vr::k_ulInvalidInputComponentHandle;
+    }
+    void* GetComponent(const char*) override { return nullptr; }
+
+    bool matches_haptic(vr::VRInputComponentHandle_t h) const {
+        return haptic_ != vr::k_ulInvalidInputComponentHandle && haptic_ == h;
+    }
+    double pitch() const { return pitch_; }
+
+    // Writes input only when a value changed, so SteamVR is not flooded at the tracking rate.
+    void update_input(const ControllerEntry& e) {
+        if (!active()) return;
+        auto* in = vr::VRDriverInput();
+        auto set_bool = [&](vr::VRInputComponentHandle_t h, bool& last, bool now) {
+            if (h == vr::k_ulInvalidInputComponentHandle || last == now) return;
+            in->UpdateBooleanComponent(h, now, 0);
+            last = now;
+        };
+        auto set_scalar = [&](vr::VRInputComponentHandle_t h, float& last, float now) {
+            if (h == vr::k_ulInvalidInputComponentHandle || last == now) return;
+            in->UpdateScalarComponent(h, now, 0);
+            last = now;
+        };
+        set_bool(first_, v_first_, (e.pressed & mask_.first) != 0);
+        set_bool(second_, v_second_, (e.pressed & mask_.second) != 0);
+        set_bool(stick_click_, v_stick_click_, (e.pressed & mask_.stick) != 0);
+        if (mask_.menu) set_bool(menu_, v_menu_, (e.pressed & mask_.menu) != 0);
+        set_scalar(stick_x_, v_stick_x_, e.stick_x);
+        set_scalar(stick_y_, v_stick_y_, e.stick_y);
+        set_scalar(grip_, v_grip_, e.grip);
+        set_scalar(trigger_value_, v_trigger_, e.trigger);
+        set_bool(trigger_click_, v_trigger_click_, dev::trigger_click(v_trigger_click_, e.trigger));
+        set_bool(trigger_touch_, v_trigger_touch_, e.trigger > 0.02f);
+    }
+    void release_input() { update_input(ControllerEntry{}); }
+
+private:
+    unsigned hand_;
+    dev::HandMask mask_;
+    double pitch_ = 0.0;
+    vr::VRInputComponentHandle_t haptic_ = vr::k_ulInvalidInputComponentHandle, first_ = haptic_,
+                                 second_ = haptic_, stick_click_ = haptic_, menu_ = haptic_,
+                                 stick_x_ = haptic_, stick_y_ = haptic_, grip_ = haptic_,
+                                 trigger_value_ = haptic_, trigger_click_ = haptic_,
+                                 trigger_touch_ = haptic_;
+    bool v_first_ = false, v_second_ = false, v_stick_click_ = false, v_menu_ = false,
+         v_trigger_click_ = false, v_trigger_touch_ = false;
+    float v_stick_x_ = 0, v_stick_y_ = 0, v_grip_ = 0, v_trigger_ = 0;
+};
+
+// The display redirect device only carries the virtual display component.
+class Redirect final : public vr::ITrackedDeviceServerDriver {
+public:
+    explicit Redirect(ulnk::video::VirtualDisplay& display, uint64_t luid) : display_(display), luid_(luid) {}
+    vr::EVRInitError Activate(uint32_t index) override {
+        auto c = vr::VRProperties()->TrackedDeviceToPropertyContainer(index);
+        vr::VRProperties()->SetStringProperty(c, vr::Prop_ModelNumber_String, "Unlink display redirect");
+        vr::VRProperties()->SetUint64Property(c, vr::Prop_GraphicsAdapterLuid_Uint64, luid_);
+        log("Unlink display redirect activated.");
+        return vr::VRInitError_None;
+    }
+    void Deactivate() override {}
+    void EnterStandby() override {}
+    void* GetComponent(const char* name) override {
+        return name && std::strcmp(name, vr::IVRVirtualDisplay_Version) == 0 ? &display_ : nullptr;
+    }
+    void DebugRequest(const char*, char* response, uint32_t length) override {
+        if (response && length) response[0] = '\0';
+    }
+    vr::DriverPose_t GetPose() override {
+        vr::DriverPose_t p = dev::invalid_pose();
+        p.deviceIsConnected = p.poseIsValid = true;
+        p.result = vr::TrackingResult_Running_OK;
+        return p;
+    }
+
+private:
+    ulnk::video::VirtualDisplay& display_;
+    uint64_t luid_;
+};
+
+// ---- Provider ------------------------------------------------------------------------
+
+class Provider final : public vr::IServerTrackedDeviceProvider {
+public:
+    vr::EVRInitError Init(vr::IVRDriverContext* context) override {
+        VR_INIT_SERVER_DRIVER_CONTEXT(context);
+        // Stay out of the way when no Unlink server is running (and when a real headset is up).
+        if (!ulnk::link::server_advertised()) {
+            log("Unlink idle: no Unlink server is running.");
+            return vr::VRInitError_None;
+        }
+        vr::TrackedDevicePose_t hmd{};
+        vr::VRServerDriverHost()->GetRawTrackedDevicePoses(0, &hmd, 1);
+        if (hmd.bDeviceIsConnected) {
+            log("Unlink idle: another headset is active.");
+            return vr::VRInitError_None;
+        }
+
+        uint32_t fps = uint32_t(vr::VRSettings()->GetInt32("driver_unlink", "fps"));
+        if (fps < 30 || fps > 144) fps = 72;
+        uint32_t mbps = uint32_t(vr::VRSettings()->GetInt32("driver_unlink", "bitrate_mbps"));
+        if (mbps < 5 || mbps > 500) mbps = 100;
+
+        link_.start();
+        display_ = std::make_unique<ulnk::video::VirtualDisplay>(
+            link_, [this] { return head_for_frame(); }, fps, mbps * 1000, [](const char* m) { log(m); });
+        uint64_t luid = 0;
+        if (!display_->Prepare(luid)) {
+            log("Unlink display preparation failed.");
+            display_.reset();
+            link_.stop();
+            return vr::VRInitError_Driver_Failed;
+        }
+        redirect_ = std::make_unique<Redirect>(*display_, luid);
+        // The redirect is registered before the headset, as the prototype required.
+        if (!vr::VRServerDriverHost()->TrackedDeviceAdded("unlink-display-redirect",
+                                                         vr::TrackedDeviceClass_DisplayRedirect, redirect_.get()))
+            log("Unlink display redirect registration failed.");
+        if (!vr::VRServerDriverHost()->TrackedDeviceAdded("unlink-hmd", vr::TrackedDeviceClass_HMD, &headset_)) {
+            log("Unlink headset registration failed.");
+            return vr::VRInitError_Driver_Failed;
+        }
+        vr::VRServerDriverHost()->TrackedDeviceAdded("unlink-controller-left", vr::TrackedDeviceClass_Controller, &left_);
+        vr::VRServerDriverHost()->TrackedDeviceAdded("unlink-controller-right", vr::TrackedDeviceClass_Controller, &right_);
+        running_ = true;
+        pose_thread_ = std::thread(&Provider::pose_loop, this);
+        log("Unlink provider loaded.");
+        return vr::VRInitError_None;
+    }
+
+    void Cleanup() override {
+        running_ = false;
+        if (pose_thread_.joinable()) pose_thread_.join();
+        redirect_.reset();
+        display_.reset();
+        link_.stop();
+        VR_CLEANUP_SERVER_DRIVER_CONTEXT();
+    }
+    const char* const* GetInterfaceVersions() override { return vr::k_InterfaceVersions; }
+
+    void RunFrame() override {
+        vr::VREvent_t event{};
+        while (vr::VRServerDriverHost()->PollNextEvent(&event, sizeof(event))) {
+            if (event.eventType != vr::VREvent_Input_HapticVibration) continue;
+            const auto& h = event.data.hapticVibration;
+            ulnk::link::HapticMsg msg;
+            msg.duration_s = h.fDurationSeconds;
+            msg.frequency_hz = h.fFrequency;
+            msg.amplitude = h.fAmplitude;
+            if (left_.matches_haptic(h.componentHandle)) msg.device = 0;
+            else if (right_.matches_haptic(h.componentHandle)) msg.device = 1;
+            else continue;
+            link_.send_haptic(msg);
+        }
+        report();
+    }
+    bool ShouldBlockStandbyMode() override { return false; }
+    void EnterStandby() override {}
+    void LeaveStandby() override {}
+
+private:
+    // The head pose the compositor is rendering for, echoed with each frame. SteamVR does not
+    // say which pose a Present() used, so this is the newest one the driver has published:
+    // an approximation, to be measured on hardware.
+    ulnk::link::HeadEntry head_for_frame() {
+        std::lock_guard<std::mutex> lock(head_mutex_);
+        return head_;
+    }
+
+    void pose_loop() {
+        uint32_t last_sequence = 0;
+        bool have = false, lost = true;
+        while (running_.load()) {
+            const LinkSnapshot snap = link_.snapshot();
+            const uint64_t now = steady_ns();
+            const bool fresh = snap.have_tracking && now - snap.received_ns <= kStaleNs;
+            if (fresh && (!have || snap.tracking.sequence != last_sequence)) {
+                have = true;
+                last_sequence = snap.tracking.sequence;
+                lost = false;
+                const auto& t = snap.tracking;
+                const int64_t held = int64_t(now - snap.received_ns);
+                headset_.Publish(dev::to_driver_pose(t.head.pose, t.head.valid, t.age_ns, held, 0.0));
+                {
+                    std::lock_guard<std::mutex> lock(head_mutex_);
+                    head_ = t.head;
+                }
+                left_.Publish(dev::to_driver_pose(t.left.pose, t.left.pose_valid, t.age_ns, held, left_.pitch()));
+                right_.Publish(dev::to_driver_pose(t.right.pose, t.right.pose_valid, t.age_ns, held, right_.pitch()));
+                if (t.left.input_valid) left_.update_input(t.left); else left_.release_input();
+                if (t.right.input_valid) right_.update_input(t.right); else right_.release_input();
+            } else if (!fresh && !lost) {
+                lost = true;
+                have = false;
+                headset_.Publish(dev::invalid_pose());
+                left_.Publish(dev::invalid_pose());
+                right_.Publish(dev::invalid_pose());
+                left_.release_input();
+                right_.release_input();
+                std::lock_guard<std::mutex> lock(head_mutex_);
+                head_ = {};
+                log("Unlink tracking lost.");
+            }
+            Sleep(2);
+        }
+    }
+
+    void report() {
+        const uint64_t now = steady_ns();
+        if (now - last_report_ < 5'000'000'000ULL) return;
+        last_report_ = now;
+        if (!display_) return;
+        const auto s = display_->stats();
+        char line[256];
+        std::snprintf(line, sizeof(line),
+                      "Unlink link=%s state=%u present=%llu copied=%llu encoded=%llu sent=%llu dropped=%llu "
+                      "failed=%llu size=%ux%u",
+                      link_.connected() ? "up" : "down", unsigned(link_.state()),
+                      (unsigned long long)s.presents, (unsigned long long)s.copied,
+                      (unsigned long long)s.encoded, (unsigned long long)s.sent,
+                      (unsigned long long)s.dropped, (unsigned long long)s.failed, s.width, s.height);
+        log(line);
+    }
+
+    LinkClient link_;
+    std::unique_ptr<ulnk::video::VirtualDisplay> display_;
+    std::unique_ptr<Redirect> redirect_;
+    Headset headset_;
+    Controller left_{0};
+    Controller right_{1};
+    std::thread pose_thread_;
+    std::atomic<bool> running_{false};
+    std::mutex head_mutex_;
+    ulnk::link::HeadEntry head_;
+    uint64_t last_report_ = 0;
+};
+
+Provider provider;
+
+}  // namespace
+
+extern "C" __declspec(dllexport) void* HmdDriverFactory(const char* name, int* error) {
+    if (name && std::strcmp(name, vr::IServerTrackedDeviceProvider_Version) == 0) return &provider;
+    if (error) *error = vr::VRInitError_Init_InterfaceNotFound;
+    return nullptr;
+}

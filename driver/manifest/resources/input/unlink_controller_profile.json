@@ -1,0 +1,25 @@
+{
+  "jsonid": "input_profile",
+  "controller_type": "unlink_controller",
+  "input_bindingui_mode": "controller_handed",
+  "input_bindingui_left": {"image": "{oculus}/icons/oculus_touch_left.svg"},
+  "input_bindingui_right": {"image": "{oculus}/icons/oculus_touch_right.svg"},
+  "input_source": {
+    "/input/a": {"type": "button", "click": true},
+    "/input/b": {"type": "button", "click": true},
+    "/input/x": {"type": "button", "click": true},
+    "/input/y": {"type": "button", "click": true},
+    "/input/application_menu": {"type": "button", "click": true},
+    "/input/joystick": {"type": "joystick", "click": true},
+    "/input/grip": {"type": "trigger", "value": true},
+    "/output/haptic": {"type": "vibration"},
+    "/input/trigger": {
+      "type": "trigger",
+      "touch": true,
+      "value": true,
+      "click": true,
+      "binding_image_point": [250, 60],
+      "order": 1
+    }
+  }
+}

@@ -1,0 +1,59 @@
+// Pure checks of the link-to-OpenVR conversions (no SteamVR runtime needed).
+#include <cmath>
+#include <cstdio>
+
+#include "device/pose_math.h"
+
+using namespace ulnk::device;
+
+static int failures = 0;
+#define CHECK(cond)                                                              \
+    do {                                                                         \
+        if (!(cond)) {                                                           \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            ++failures;                                                          \
+        }                                                                        \
+    } while (0)
+
+static bool near(double a, double b) { return std::fabs(a - b) < 1e-6; }
+
+int main() {
+    // Wire order is x y z w; OpenVR wants w x y z.
+    ulnk::link::Pose p;
+    p.orientation[0] = 0.1f;
+    p.orientation[1] = 0.2f;
+    p.orientation[2] = 0.3f;
+    p.orientation[3] = 0.9f;
+    p.position[0] = 1;
+    p.position[1] = 2;
+    p.position[2] = 3;
+    const auto d = to_driver_pose(p, true, 4'000'000, 3'000'000, 0.0);
+    CHECK(near(d.qRotation.w, 0.9) && near(d.qRotation.x, 0.1f));
+    CHECK(near(d.qRotation.y, 0.2f) && near(d.qRotation.z, 0.3f));
+    CHECK(d.vecPosition[0] == 1 && d.vecPosition[1] == 2 && d.vecPosition[2] == 3);
+    CHECK(near(d.poseTimeOffset, -0.007));  // age plus time held, as a past offset
+    CHECK(d.poseIsValid && d.deviceIsConnected && d.result == vr::TrackingResult_Running_OK);
+
+    const auto inv = to_driver_pose(p, false, 0, 0, 0.0);
+    CHECK(!inv.poseIsValid && inv.result == vr::TrackingResult_Uninitialized);
+    CHECK(near(invalid_pose().qRotation.w, 1.0));
+
+    // A zero pitch is the identity; 90 degrees about local X turns identity into (cos45, sin45).
+    const vr::HmdQuaternion_t id{1, 0, 0, 0};
+    const auto same = pitch_local(id, 0);
+    CHECK(near(same.w, 1) && near(same.x, 0));
+    const auto q = pitch_local(id, 90);
+    CHECK(near(q.w, std::sqrt(0.5)) && near(q.x, std::sqrt(0.5)));
+
+    // Trigger click has hysteresis.
+    CHECK(!trigger_click(false, 0.85f));
+    CHECK(trigger_click(false, 0.9f));
+    CHECK(trigger_click(true, 0.85f));
+    CHECK(!trigger_click(true, 0.8f));
+
+    // The Meta button is not mapped for either hand; the menu candidate is left only.
+    CHECK(kLeftMask.menu == 0x00100000 && kRightMask.menu == 0);
+
+    if (failures == 0) std::puts("pose_math_test: ok");
+    return failures == 0 ? 0 : 1;
+}

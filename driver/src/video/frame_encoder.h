@@ -1,0 +1,41 @@
+#pragma once
+// The boundary between capture and encoding. An encoder takes a GPU texture the driver owns
+// and returns one HEVC access unit in Annex B form (keyframes carry VPS, SPS and PPS, see
+// docs/driver-link.md). Encoders run on the display worker thread, never inside Present().
+#include <d3d11.h>
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace ulnk::video {
+
+struct EncoderParams {
+    uint32_t width = 0, height = 0;
+    uint32_t fps = 72;
+    uint32_t bitrate_kbps = 100000;
+};
+
+struct EncodedFrame {
+    std::vector<uint8_t> data;
+    bool keyframe = false;
+};
+
+class FrameEncoder {
+public:
+    virtual ~FrameEncoder() = default;
+    virtual const char* name() const = 0;
+    // Encodes one picture. Returns false when no output was produced (error or encoder
+    // latency); `error` is set only for errors.
+    virtual bool encode(ID3D11Texture2D* texture, bool force_keyframe, EncodedFrame& out,
+                        std::string& error) = 0;
+};
+
+// Picks the best available encoder for `device`. Returns nullptr and sets `reason` when none
+// is implemented. At this milestone none is: GPU encoders (NVENC, AMF, QuickSync) are the next
+// piece of driver work and need real hardware to validate.
+std::unique_ptr<FrameEncoder> make_encoder(ID3D11Device* device, const EncoderParams& params,
+                                           std::string& reason);
+
+}  // namespace ulnk::video
