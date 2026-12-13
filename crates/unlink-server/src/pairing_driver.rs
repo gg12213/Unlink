@@ -318,6 +318,9 @@ impl<E: InviteOkEncoder> PairingDriver<E> {
                 match next {
                     Ok(Some(m)) => {
                         tracing::debug!(kind = ?m.message_type, capnp_len = m.capnp.len(), "received control message");
+                        if m.message_type == MessageType::InviteError {
+                            log_error_fields(&m.capnp);
+                        }
                         if m.message_type == MessageType::Invite {
                             if let Ok(inv) = unlink_proto::pairing::Invite::parse(&m.capnp) {
                                 out.notices.push(Notice::InviteReceived {
@@ -436,6 +439,20 @@ impl<E: InviteOkEncoder> PairingDriver<E> {
         out.to_peer.extend(session.seal(&bytes));
         Ok(())
     }
+}
+
+/// Debug-log the numeric fields of an `InviteError` from the headset so a rejection can be
+/// diagnosed. Only the root's data words and pointer count are logged: no byte lists, so no
+/// pairing material or text.
+fn log_error_fields(capnp: &[u8]) {
+    let Ok(root) = unlink_proto::capnp::Message::parse(capnp).and_then(|m| m.root()) else {
+        tracing::debug!("InviteError body did not parse");
+        return;
+    };
+    let words: Vec<String> = (0..root.data_words())
+        .map(|i| format!("{:#018x}", root.u64_at(i * 8)))
+        .collect();
+    tracing::debug!(data_words = ?words, pointers = root.pointer_count(), "InviteError fields");
 }
 
 #[cfg(test)]

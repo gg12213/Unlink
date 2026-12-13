@@ -302,12 +302,7 @@ fn full_pairing_over_split_sockets_with_a_real_tls_client() {
         0x0b,
         Builder::new(2, 0).finish(),
     );
-    // Pairing is withheld until the user confirms the code (assumption documented in the state machine).
-    assert!(
-        quest.out.recv_timeout(Duration::from_millis(300)).is_err(),
-        "Pairing must wait for the user"
-    );
-    tx.send(NetEvent::UserConfirmed).unwrap();
+    // Pairing follows the headset's ack at once; the user's confirmation gates only the commit.
     let pairing = quest.expect();
     assert_eq!(
         (pairing.message_type, pairing.field1, pairing.seq),
@@ -321,6 +316,13 @@ fn full_pairing_over_split_sockets_with_a_real_tls_client() {
         (recovered.message_type, recovered.field1, recovered.seq),
         (MessageType::ProcessRecovered, 0x09, 3)
     );
+    // Nothing is committed until the user confirms the code.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !server.is_finished(),
+        "must wait for the user's confirmation"
+    );
+    tx.send(NetEvent::UserConfirmed).unwrap();
 
     let Outcome::Paired(p) = server.join().unwrap() else {
         panic!("expected pairing to succeed")
