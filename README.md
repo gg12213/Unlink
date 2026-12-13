@@ -38,26 +38,28 @@ flowchart LR
 
 **This is real, but it is very early.** Unlink is not ready to replace your everyday VR setup, and there is no supported release or installation guide yet.
 
-On a Quest 3, the prototype has paired through the headset's native Link interface, streamed a SteamVR scene to the headset, and shown tracked head and controller movement. One test reached roughly **72 frames per second**. Seeing SteamVR through our own implementation is a huge milestone—and there's still a lot to fix.
+There are two code bases. The **Rust server** (`crates/`, a command-line program) is the production path. The Python prototype that proved the protocol is not in this repository.
+
+On one Quest 3 and a Windows PC, the Rust server has paired with the headset (the code is confirmed on both sides and the trust is stored), accepted its streaming session, shown a generated test picture, tracked head and controller movement, and kept the picture fixed in space as the head moved. The prototype has also streamed a SteamVR scene at roughly 72 frames per second; the Rust path has **not** yet done that.
 
 | Area | Current state |
 | --- | --- |
-| **Pairing & connection** | A Quest 3 can connect; pairing is not reliably retained across server restarts. |
-| **SteamVR video** | Real frames reach the headset, but image quality, latency, and stability need work. |
-| **Tracking** | Head and controller poses flow into SteamVR; calibration and prediction need work. |
-| **Controller input** | A right-trigger mapping is being tested. Other controls and haptics are unfinished. |
-| **Compatibility** | Quest 3 on Windows has been tested. Other headsets and configurations need validation. |
-
-The public repository is currently an initial project snapshot. The local research prototype is not yet available here as a runnable release.
+| **Pairing** | Works on one Quest 3 on Windows; stored in the Windows credential store. Re-pairing, `forget` after a real pair, and reconnect are untested. **Linux (Arch-based):** the server starts, but pairing from the headset did not work in a first test; not investigated yet. |
+| **Session and tracking** | Launch connection, capability exchange, head and controller poses and button changes decode from real traffic. The Meta and menu buttons are not mapped yet. |
+| **Video** | A test pattern encoded with ffmpeg reaches the headset. The SteamVR driver can encode on the GPU (Windows hardware HEVC encoder, checked with a standalone probe on one NVIDIA card); this has not yet run inside SteamVR or reached a headset. Frames over about 262 KB are not supported yet. No frame rate, bitrate or latency measured. |
+| **SteamVR driver** | A C++ driver exists (headset, controllers, input, haptic forwarding, a virtual display) and builds and passes its tests in CI. It has **never been loaded by SteamVR**; display geometry and floor/boundary offsets are placeholders. |
+| **Audio** | A test tone and a microphone level meter only. PC audio and the headset microphone are not connected. |
+| **Haptics** | Forwarded from the driver to the server; not yet sent to the headset. |
+| **Compatibility** | One Quest 3, Windows 11, one NVIDIA GPU. Everything else is unverified. |
 
 ## What's next
 
-- **Make the controllers useful:** triggers, grips, buttons, thumbsticks, and haptics.
-- **Make the stream feel good:** better image quality, lower latency, accurate headset calibration, and reliable frame delivery.
-- **Make connections stick:** persistent pairing, reconnects, and useful error handling.
-- **Build the Rust server:** carry the verified protocol and streaming work into the long-term implementation.
-- **Get ready for real use:** test more headsets and SteamVR applications, then make setup repeatable.
-
+- **First end-to-end run:** load the driver in SteamVR, connect the headset through the Rust server, and measure frame rate, bitrate and latency.
+- **Make the stream feel good:** large frames and multi-slice sending, frame pacing from the driver, accurate headset calibration, floor and boundary alignment.
+- **Make the controllers useful:** buttons, thumbsticks and haptics to the headset.
+- **Make connections stick:** persistent pairing, reconnects and useful error messages; find out why Linux pairing fails.
+- **Audio:** capture PC audio and carry the headset microphone to the PC.
+- **Get ready for real use:** other GPUs and headsets, an installer or release build, a setup guide.
 ## Get involved
 
 **Human and AI-assisted contributors are welcome.** Whether you enjoy reverse engineering, Rust, VR, testing, documentation, or finding the bug everyone else missed, we'd love your help. Contributions should be reviewed and tested on real hardware, however they were made.
