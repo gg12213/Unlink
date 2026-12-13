@@ -95,6 +95,7 @@ void VirtualDisplay::Present(const vr::PresentInfo_t* info, uint32_t info_size) 
         return;
     }
     width_ = desc.Width;
+    format_ = uint32_t(desc.Format);
     height_ = desc.Height;
     if (!slot->texture || slot->desc.Width != desc.Width || slot->desc.Height != desc.Height ||
         slot->desc.Format != desc.Format) {
@@ -194,6 +195,7 @@ void VirtualDisplay::worker() {
                 frame.size = uint32_t(out.data.size());
                 if (link_.send_frame(frame)) {
                     ++sent_;
+                    bytes_ += out.data.size();
                     if (out.keyframe) need_keyframe_ = false;
                 } else {
                     ++dropped_;
@@ -213,7 +215,7 @@ void VirtualDisplay::worker() {
 
 VirtualDisplay::Stats VirtualDisplay::stats() const {
     return {presents_.load(), copied_.load(), encoded_.load(), sent_.load(),
-            dropped_.load(),  failed_.load(), width_.load(),   height_.load()};
+            dropped_.load(),  failed_.load(), bytes_.load(),  width_.load(),   height_.load(), format_.load()};
 }
 
 void VirtualDisplay::WaitForPresent() {

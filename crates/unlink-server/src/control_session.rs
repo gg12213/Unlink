@@ -860,7 +860,7 @@ impl ControlSession {
                 0
             },
             timestamp_ns: (now as i64).saturating_add(offset),
-            fov_tangents: FrameInfo::UNIT_FOV,
+            fov_tangents: FrameInfo::STEAMVR_FOV,
             pose: self
                 .current_pose
                 .or_else(|| self.latest_poses.as_ref().and_then(|p| p.head)),

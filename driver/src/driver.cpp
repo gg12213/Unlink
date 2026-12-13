@@ -408,14 +408,14 @@ private:
         last_report_ = now;
         if (!display_) return;
         const auto s = display_->stats();
-        char line[256];
+        char line[320];
         std::snprintf(line, sizeof(line),
                       "Unlink link=%s state=%u present=%llu copied=%llu encoded=%llu sent=%llu dropped=%llu "
-                      "failed=%llu size=%ux%u",
+                      "failed=%llu bytes=%llu size=%ux%u format=%u",
                       link_.connected() ? "up" : "down", unsigned(link_.state()),
                       (unsigned long long)s.presents, (unsigned long long)s.copied,
                       (unsigned long long)s.encoded, (unsigned long long)s.sent,
-                      (unsigned long long)s.dropped, (unsigned long long)s.failed, s.width, s.height);
+                      (unsigned long long)s.dropped, (unsigned long long)s.failed, (unsigned long long)s.bytes, s.width, s.height, s.format);
         log(line);
     }
 

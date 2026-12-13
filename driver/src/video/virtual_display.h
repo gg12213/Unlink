@@ -42,8 +42,8 @@ public:
     bool GetTimeSinceLastVsync(float* elapsed, uint64_t* count) override;
 
     struct Stats {
-        uint64_t presents = 0, copied = 0, encoded = 0, sent = 0, dropped = 0, failed = 0;
-        uint32_t width = 0, height = 0;
+        uint64_t presents = 0, copied = 0, encoded = 0, sent = 0, dropped = 0, failed = 0, bytes = 0;
+        uint32_t width = 0, height = 0, format = 0;
     };
     Stats stats() const;
 
@@ -88,6 +88,8 @@ private:
     uint64_t interval_ns_;
 
     std::atomic<uint64_t> presents_{0}, copied_{0}, encoded_{0}, sent_{0}, dropped_{0}, failed_{0};
+    std::atomic<uint64_t> bytes_{0};
+    std::atomic<uint32_t> format_{0};
     std::atomic<uint32_t> width_{0}, height_{0};
 };
 

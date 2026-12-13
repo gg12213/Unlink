@@ -121,6 +121,14 @@ pub struct FrameInfo {
 impl FrameInfo {
     /// A symmetric placeholder field of view (tangent 1.0 on every side).
     pub const UNIT_FOV: [f32; 8] = [1.0; 8];
+
+    /// The field of view SteamVR renders for (the driver reports the same numbers through
+    /// `GetProjectionRaw`): the tangents the prototype sent for SteamVR, a Quest 3 approximation
+    /// (about 110 by 96 degrees per eye). The headset shows a picture over the field of view named
+    /// here, so a smaller value leaves visible edges.
+    pub const STEAMVR_FOV: [f32; 8] = [
+        1.428_148, 1.428_148, 1.110_613, 1.110_613, 1.428_148, 1.428_148, 1.110_613, 1.110_613,
+    ];
 }
 
 /// The 200-byte metadata record for one frame.
