@@ -152,11 +152,18 @@ pub fn server_value_commitment(server_value: &[u8; VALUE_LEN]) -> [u8; 32] {
     Sha256::digest(server_value).into()
 }
 
+/// Value of the unexplained u16 at `Pairing` data byte 2 (observed, meaning unknown). [I]
+pub const PAIRING_MARKER: u16 = 1;
+
 /// PC -> Quest `Pairing` (root data2/ptr0, 48-byte framed). [V]: the u16 at data byte 4 is the
 /// launch listener port the headset connects to next (section 32). Session fields: [I] as above.
+/// The u16 at data byte 2 is `PAIRING_MARKER`: set to 1 in the one official message this layout
+/// was decoded from, meaning unknown. A first live run with it left at 0 was answered with an
+/// `InviteError` 5 ms after `Pairing`.
 pub fn build_pairing(session_type: u16, session_id: u64, launch_port: u16) -> Vec<u8> {
     let mut b = Builder::new(2, 0);
     b.set_u16(0, session_type)
+        .set_u16(2, PAIRING_MARKER)
         .set_u16(4, launch_port)
         .set_u64(8, session_id);
     b.finish()
@@ -259,6 +266,16 @@ mod tests {
     #[test]
     fn pairing_and_process_recovered_have_documented_sizes() {
         assert_eq!(build_pairing(1, 7, 52161).len(), 32); // 48 framed, note 19
+        let w = |i: usize| {
+            u64::from_le_bytes(
+                build_pairing(1, 7, 52161)[8 + i * 8..16 + i * 8]
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        assert_eq!(w(0), 0x0000_0002_0000_0000, "root: data 2, ptrs 0");
+        assert_eq!(w(1), 0x0000_cbc1_0001_0001, "type 1, marker 1, port 52161");
+        assert_eq!(w(2), 7, "sessionId");
         assert_eq!(build_process_recovered(7).len(), 24);
         assert_eq!(
             parse_pairing_port(&build_pairing(1, 7, 52161)).unwrap(),
