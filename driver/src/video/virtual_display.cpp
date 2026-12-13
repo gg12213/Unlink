@@ -192,6 +192,10 @@ bool VirtualDisplay::ensure_encoder(const D3D11_TEXTURE2D_DESC& desc) {
     return encoder_ != nullptr;
 }
 
+namespace {
+constexpr size_t kMaxPicture = 255000;  // under the 262,140-byte frame payload limit
+}
+
 void VirtualDisplay::worker() {
     while (!stop_.load()) {
         Slot* slot = nullptr;
@@ -233,6 +237,23 @@ void VirtualDisplay::worker() {
             const uint64_t encode_started = now_ns();
             const bool encoded_ok = encoder_->encode(slot->texture.Get(), need_keyframe_, out, error);
             encode_ns_ += now_ns() - encode_started;
+            // One picture must fit one frame to the headset (262,140 bytes). The encoder cannot be
+            // made to respect that, so when a picture comes out too large the quality floor is
+            // raised a little and the encoder rebuilt; each scene settles at the lowest floor
+            // that fits. Only with predicted pictures: intra-only already runs at the safe floor.
+            if (encoded_ok && !intra_only_ && out.data.size() > kMaxPicture && min_qp_ < 44) {
+                min_qp_ += out.keyframe ? 4 : 2;
+                char note[120];
+                std::snprintf(note, sizeof(note), "Unlink picture of %zu bytes is over the frame limit: raising the quality floor to %u.", out.data.size(), min_qp_);
+                if (log_) log_(note);
+                encoder_.reset();
+                encoder_tried_ = false;
+                need_keyframe_ = true;
+                ++dropped_;
+                std::lock_guard<std::mutex> lock(mutex_);
+                slot->state = State::Free;
+                continue;
+            }
             if (encoded_ok) {
                 ++encoded_;
                 link::FrameMsg frame;

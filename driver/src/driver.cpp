@@ -359,7 +359,7 @@ public:
             // single pictures inside the frame limit.
             const int intra = vr::VRSettings()->GetInt32("driver_unlink", "intra_only");
             int qp = vr::VRSettings()->GetInt32("driver_unlink", "min_qp");
-            if (qp < 10 || qp > 51) qp = 36;
+            if (qp < 0 || qp > 51) qp = 36;
             display_->set_encoder_options(intra != 0, uint32_t(qp));
         }
         uint64_t luid = 0;

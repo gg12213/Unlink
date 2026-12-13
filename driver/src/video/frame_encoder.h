@@ -15,6 +15,7 @@ struct EncoderParams {
     uint32_t width = 0, height = 0;
     uint32_t fps = 72;
     uint32_t bitrate_kbps = 100000;
+    uint32_t key_min_qp = 34;  // floor used for keyframes when predicted pictures are on
     uint32_t min_qp = 36;  // quality floor that keeps keyframes inside the single-frame limit
     // Every picture a keyframe. The headset-side handling of predicted pictures (frame-type flags in
     // the metadata) is unverified; intra-only streams are what has been seen working, and a lost

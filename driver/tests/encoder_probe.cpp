@@ -38,6 +38,9 @@ int main(int argc, char** argv) {
     params.fps = argc > 4 ? unsigned(std::atoi(argv[4])) : 72;
     params.bitrate_kbps = argc > 5 ? unsigned(std::atoi(argv[5])) : 100000;
     const int frames = argc > 6 ? std::atoi(argv[6]) : 120;
+    if (const char* v = std::getenv("PROBE_PREDICTED")) params.intra_only = std::atoi(v) == 0;
+    if (const char* v = std::getenv("PROBE_MINQP")) params.min_qp = unsigned(std::atoi(v));
+    if (const char* v = std::getenv("PROBE_KEYQP")) params.key_min_qp = unsigned(std::atoi(v));
 
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;

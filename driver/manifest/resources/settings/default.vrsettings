@@ -3,8 +3,8 @@
     "controller_pitch_left_degrees": 45.0,
     "controller_pitch_right_degrees": 45.0,
     "fps": 72,
-    "eye_width": 960,
-    "eye_height": 1088,
+    "eye_width": 1920,
+    "eye_height": 2080,
     "bitrate_mbps": 100,
     "floor_offset_m": 1.6,
     "render_pose_age_ms": 8.0,
@@ -12,7 +12,7 @@
     "head_prediction_gain": 0.7,
     "velocity_smoothing": 0.4,
     "pose_age_compensation": 1.0,
-    "intra_only": 1,
-    "min_qp": 36
+    "intra_only": 0,
+    "min_qp": 14
   }
 }

@@ -56,13 +56,13 @@ Edit `resources/settings/default.vrsettings` in the installed driver folder (res
 | `controller_prediction_gain`, `head_prediction_gain` | 0.5, 0.7 | Scale on the velocities SteamVR extrapolates with. 0 turns prediction off; lower if movement overshoots. |
 | `velocity_smoothing` | 0.4 | 0.05 to 1: how fast the velocity estimate follows new samples (lower is smoother). |
 | `pose_age_compensation` | 1.0 | 0 to 1: how much of a sample's age SteamVR is told to extrapolate over. |
-| `intra_only` | 1 | 1: every picture a keyframe (verified). 0: predicted pictures (efficient, unverified on the headset). |
-| `min_qp` | 36 | Quality floor that keeps one picture under the 262,140-byte frame limit; lower it only with `intra_only` 0. |
+| `intra_only` | 0 | 1: every picture a keyframe (the safe, low-quality mode that was verified first). 0: predicted pictures, far more efficient; this ran on the headset at 3840x2080 without being reported broken. |
+| `min_qp` | 14 | Starting quality floor (lower is sharper, 0 to 51). A picture over the 255,000-byte limit raises it by 2 to 4 and rebuilds the encoder, so each scene settles at the lowest floor that fits; with `intra_only` 1 it is fixed (use 36). |
 | `render_pose_age_ms` | 8 | How old the head pose echoed with each picture is. SteamVR renders with a pose from before the picture is presented, and the headset reprojects from the echoed pose, so 0 (newest) makes the picture wobble when the head moves. Try 4 to 20 and keep what looks steadiest. |
 | `fps`, `bitrate_mbps` | 72, 100 | Frame rate and encoder bitrate. |
-| `eye_width`, `eye_height` | 960, 1088 | Picture size per eye (the stream is both eyes side by side, so the default is 1920x1088 in total, far below the headset's 2064x2208 per eye). Rounded to 16. Raise both for a sharper picture; a bigger picture needs `intra_only` 0 and a lower `min_qp` to fit the frame limit. Not yet tried on the headset above the default. |
+| `eye_width`, `eye_height` | 1920, 2080 | Picture size per eye (the stream is both eyes side by side). Rounded to 16. The headset's panel is 2064x2208 per eye; the official client at its highest setting sends about 2700x2900 per eye. Larger costs GPU time. |
 
-A first quality experiment (all unverified on the headset): `eye_width` 1920, `eye_height` 2080, `intra_only` 0, `min_qp` 24, `bitrate_mbps` 100. If the picture breaks, set `intra_only` back to 1 and the size back to the default.
+The defaults are the quality settings. For the old safe low-resolution mode use `eye_width` 960, `eye_height` 1088, `intra_only` 1, `min_qp` 36.
 
 The driver logs `Unlink input <hand> pressed=0x...` to SteamVR's `vrserver` log whenever a hand's
 pressed bits change; use it to find a button's bit.

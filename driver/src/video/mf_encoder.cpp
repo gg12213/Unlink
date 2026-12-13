@@ -127,6 +127,19 @@ public:
             v.ulVal = 1;
             codec_->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
         }
+        // With predicted pictures the floor can be low (spend the bit rate), but a keyframe at a
+        // low floor would exceed one frame: use the higher floor for keyframes only.
+        if (codec_ && !params_.intra_only) {
+            const bool key = force_keyframe || index_ == 1;  // index_ was incremented above
+            const uint32_t want = key ? (params_.key_min_qp > params_.min_qp ? params_.key_min_qp : params_.min_qp) : params_.min_qp;
+            if (want != current_qp_) {
+                VARIANT q;
+                VariantInit(&q);
+                q.vt = VT_UI4;
+                q.ulVal = want;
+                if (SUCCEEDED(codec_->SetValue(&CODECAPI_AVEncVideoMinQP, &q))) current_qp_ = want;
+            }
+        }
         hr = transform_->ProcessInput(0, sample.Get(), 0);
         if (FAILED(hr)) return fail(error, hr_text("ProcessInput", hr));
         --need_input_;
@@ -482,6 +495,7 @@ private:
     DWORD out_size_ = 1u << 20;
     int need_input_ = 0, have_output_ = 0;
     std::vector<uint8_t> header_;
+    uint32_t current_qp_ = 0;
     std::deque<EncodedFrame> pending_;
 };
 
