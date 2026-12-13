@@ -312,6 +312,8 @@ pub(crate) fn spawn_acceptor(
                     if s.set_nonblocking(false).is_err() {
                         continue;
                     }
+                    // Small control frames (tracking, echo, audio) must not wait for Nagle.
+                    let _ = s.set_nodelay(true);
                     if tx.send(NetEvent::Accepted(s, a)).is_err() {
                         return;
                     }

@@ -39,9 +39,10 @@ impl LogLevel {
 /// Options shared by `pair` and `run`.
 #[derive(Debug, clap::Args, PartialEq, Eq)]
 pub struct SessionArgs {
-    /// This PC's IPv4 address on the headset's network.
+    /// This PC's IPv4 address on the headset's network (default: the address of the interface
+    /// this PC uses to reach the local network).
     #[arg(long)]
-    pub address: std::net::Ipv4Addr,
+    pub address: Option<std::net::Ipv4Addr>,
     /// Port to listen on (default: a free port chosen by the OS, advertised to the headset).
     #[arg(long, default_value_t = 0)]
     pub port: u16,

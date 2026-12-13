@@ -45,6 +45,26 @@ fn now_unix() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+/// The address to serve on: the one given, else the local address of the interface the OS would use
+/// to reach another host. A UDP `connect` only picks a route; nothing is sent.
+fn resolve_address(given: Option<std::net::Ipv4Addr>) -> Result<std::net::Ipv4Addr, String> {
+    if let Some(a) = given {
+        return Ok(a);
+    }
+    let probe = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))
+        .and_then(|s| {
+            s.connect((std::net::Ipv4Addr::new(192, 0, 2, 1), 9))?;
+            s.local_addr()
+        })
+        .map_err(|e| {
+            format!("cannot work out this PC's network address ({e}); pass `--address`")
+        })?;
+    match probe.ip() {
+        std::net::IpAddr::V4(a) if !a.is_unspecified() && !a.is_loopback() => Ok(a),
+        _ => Err("cannot work out this PC's network address; pass `--address`".into()),
+    }
+}
+
 pub fn pair(opts: &SessionArgs, out: &mut impl Write, err: &mut impl Write) -> u8 {
     start(Mode::Pair, opts, out, err)
 }
@@ -54,7 +74,13 @@ pub fn run(opts: &SessionArgs, out: &mut impl Write, err: &mut impl Write) -> u8
 }
 
 fn start(mode: Mode, opts: &SessionArgs, out: &mut impl Write, err: &mut impl Write) -> u8 {
-    let address = opts.address;
+    let address = match resolve_address(opts.address) {
+        Ok(a) => a,
+        Err(msg) => {
+            let _ = writeln!(err, "error: {msg}");
+            return EXIT_INVALID_INPUT;
+        }
+    };
     if address.is_unspecified()
         || address.is_loopback()
         || address.is_multicast()
@@ -178,7 +204,8 @@ fn load_source(opts: &SessionArgs, out: &mut impl Write) -> Result<Option<Source
 }
 
 fn serve_all(mode: Mode, opts: &SessionArgs, out: &mut impl Write) -> Result<u8, String> {
-    let (address, port, launch_port) = (opts.address, opts.port, opts.launch_port);
+    let address = resolve_address(opts.address)?;
+    let (port, launch_port) = (opts.port, opts.launch_port);
     let video = load_source(opts, out)?;
     let key_store = open_raw_store(Slot::ServerKey).map_err(|e| e.to_string())?;
     let trust = TrustStore(open_raw_store(Slot::Trust).map_err(|e| e.to_string())?);

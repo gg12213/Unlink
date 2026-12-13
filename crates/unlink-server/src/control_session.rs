@@ -866,6 +866,13 @@ impl ControlSession {
                     break;
                 }
             }
+            // No picture arrives as an event: look again in a millisecond.
+            let next = now.saturating_add(1_000_000);
+            if self.video_started {
+                self.next_frame_at = next;
+            } else {
+                self.video_due = Some(next);
+            }
             return;
         }
         if now < due || (self.video_started && now < self.next_frame_at) {

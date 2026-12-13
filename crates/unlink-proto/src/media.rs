@@ -104,6 +104,10 @@ pub fn split_annex_b(stream: &[u8]) -> Result<Image, ProtoError> {
     Ok(Image { config, video })
 }
 
+/// Field-of-view overscan: the picture covers this much more than the headset's display, so
+/// reprojection has picture to show beyond the edges. The driver renders with the same factor.
+const OVERSCAN: f32 = 1.15;
+
 /// Per-frame values for the metadata record.
 #[derive(Debug, Clone, Copy)]
 pub struct FrameInfo {
@@ -129,7 +133,14 @@ impl FrameInfo {
     /// These are the Quest 3 tangents (1.428148, 1.110613) times 1.15 of overscan, as the driver
     /// reports through `GetProjectionRaw`, so reprojection has picture beyond the display edges.
     pub const STEAMVR_FOV: [f32; 8] = [
-        1.642_370, 1.642_370, 1.277_205, 1.277_205, 1.642_370, 1.642_370, 1.277_205, 1.277_205,
+        1.428_148 * OVERSCAN,
+        1.428_148 * OVERSCAN,
+        1.110_613 * OVERSCAN,
+        1.110_613 * OVERSCAN,
+        1.428_148 * OVERSCAN,
+        1.428_148 * OVERSCAN,
+        1.110_613 * OVERSCAN,
+        1.110_613 * OVERSCAN,
     ];
 }
 

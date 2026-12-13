@@ -36,6 +36,7 @@ milestone needs them. Docs in `docs/` here are the public sanitized subset.
 - `crates/unlink-tls`: sans-IO TLS 1.2 server for the pairing channel (no sockets or files; entropy injected).
 - `crates/unlink-server`: the `unlink` CLI. Unimplemented commands exit 3 with an
   explicit error; they must never print success.
+- `docs/roadmap.md`: engineering notes and what is next.
 - `driver/`: the C++ SteamVR (OpenVR) driver; see `driver/README.md`. Built on Windows by `scripts/build-driver.ps1` and the `driver` CI job.
 
 ## Production requirements (from the handoff)
