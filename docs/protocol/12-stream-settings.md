@@ -414,3 +414,100 @@ setting change moves the u64.
   and u64 beyond the two readings above; what the headset answers on `0x1b` beyond one value
   and one extra word; why the state-sync stream stops at 27.1 s; the PC-to-headset `0x02`
   frames.
+
+## Third pass: where the floor comes from
+
+Question: how does the headset tell the PC where the floor is? Same captures (five official
+sessions, 72 and 120 Hz), analysis only. Numbers are metres.
+
+### The head pose (topic 0x22) is not floor-relative
+
+Head position range over each capture (x, y, z), from the pose root's head struct (the
+layout `tracking.rs` already decodes):
+
+| Capture | x | y | z | head y at first pose |
+| --- | --- | --- | --- | --- |
+| default 1 | -0.31 to -0.07 | -0.07 to 0.03 | -0.06 to 0.60 | -0.04 |
+| default 2 | -0.01 to 0.11 | -0.18 to -0.05 | -0.09 to 0.20 | -0.09 |
+| 120 Hz | 0.55 to 0.75 | 0.30 to 0.45 | -1.53 to -1.31 | 0.40 |
+| SteamVR launch | -0.15 to 0.05 | -0.17 to 0.06 | -0.04 to 0.35 | -0.03 |
+| idle, moving | -0.02 to 0.13 | -0.20 to -0.07 | 0.25 to 0.61 | -0.13 |
+
+So the pose is in a headset tracking space whose origin is **not the floor** (nothing near
+1.6) and **not always eye level at the start**: four sessions begin within about 0.15 m of
+y = 0, but the 120 Hz one begins at y = 0.40 and at x/z far from zero. The origin differs per
+session. The height of that origin above the floor is exactly what the next section carries.
+
+### The floor is in a RUNTIMEIPC reply: a boundary polygon at constant height
+
+About 5 s into every official session (right after the RUNTIMEIPC bind, before video), the
+headset sends one large RUNTIMEIPC message:
+
+- **Topic and direction**: `0x1f` RUNTIMEIPC, headset to PC, message kind 2 (a call
+  response), sent on the same service object the PC binds to a few milliseconds earlier. It
+  is the reply to a call the PC makes on method hash `be3bd83e` (an 8-byte body: `05 00`,
+  the hash, `60 01`). The PC makes that call twice and the headset answers twice with the
+  same polygon; in the same burst the PC also calls `0ac30c68` and `3c15a462` (same shape)
+  and gets no kind-2 reply in the captures (the answers, if any, are not visible).
+- **Layout of the reply body** (4308 bytes in the 120 Hz capture, 4668 in the others):
+  an 11-byte header `05 00 01`, a 4-byte type hash that is constant across captures and
+  devices (`b1e632de`), a `u16` (742 or 900; meaning unknown) and `19 00`; then **N points of
+  three little-endian `f32` (x, y, z)**, N = (length - 12) / 12 = 358 or 388; then one pad
+  byte. The points are not 4-byte aligned in the message.
+- **The field**: **y is identical in all N points of a message** (to the float): **-0.621**
+  (default 1), **-0.882** (default 2 and the SteamVR launch, same room, same session
+  family) and **-1.204** (120 Hz). That is the **floor height in the pose space of topic
+  0x22**: a closed outline (about 8 m2, 11 m perimeter, the same shape and area in three
+  sessions, translated differently because the origin moved) lying in one horizontal plane.
+  It reads as the play-area (guardian) boundary at floor level. **[V]** that it is a planar
+  closed outline and its y is constant; **[I]** that this is the guardian boundary and that
+  its y is the floor.
+- **Consistency check with the head**: head height above that plane is 1.51 to 1.65 m in
+  the 120 Hz capture (first pose 1.61 m: a standing eye height) and 0.56 to 0.94 m in the
+  other four (low: seated or lowered, which I cannot tell from the capture). In the three
+  72 Hz sessions every head position is inside the polygon in x/z; in the 120 Hz one it is
+  0.3 to 0.5 m outside the polygon in z (the user could have stood on or past the edge, or
+  the outline's x/z axes may differ from the pose axes; not resolved).
+- **Where else the floor might travel**: the headset's runtime state table (the 13 KB kind-1
+  message at start) names `GuardianUpdateCountState`, `VrSpacesState`, `SpaceState`,
+  `PrivilegedVirtualReferenceSpaceStates` and `PrivilegedApertureStates`, and the
+  zstd-delta state-sync stream (second pass) carries one 5,729-byte state record. I looked
+  for a floor value in it and found none that I could attribute; its changing words are
+  counters. A state named `GuardianUpdateCountState` suggests the PC learns *that* the
+  boundary changed from the state stream and then asks for the geometry by call, as it did
+  here. **[I]**
+- **Not the floor**: topic `0x1b` (second pass) is the PC asking for the guardian
+  *visibility* setting, a flag; it carries no geometry.
+
+### What the official PC most likely does
+
+It calls the boundary method once at session start, reads the polygon, and uses the plane
+height as the floor (and, if it wants a standing-universe room, the polygon as the play
+area). Because the 0x22 poses are origin-relative and the origin moves between sessions,
+a fixed constant cannot work: the floor offset has to come from this reply every session.
+"Only the floor position and nothing else from the play area" in SteamVR fits using just
+the constant y and ignoring x/z.
+
+### Minimal implementation (needs a headset to confirm)
+
+1. After the existing RUNTIMEIPC startup, parse the headset's bind reply (the 164-byte kind-1
+   message that lists the service's method hashes and carries the per-session object handle),
+   then send a kind-2 call on that handle for method `be3bd83e` with the 8-byte body above
+   (counter field as the PC's calls use it). The reply body is the polygon.
+2. `unlink-proto::ripc`: add `parse_boundary(body) -> Boundary { floor_y, points }` that
+   checks the 11-byte header and type hash, reads N from the length, and rejects the message
+   unless every y equals the first (so a layout surprise gives an error, not a wrong floor).
+   Golden test from a hand-assembled body.
+3. Server to driver over the link: send `floor_y` as soon as it is known; the driver uses
+   `floor_offset_m = -floor_y` (the driver already has that setting) instead of a fixed
+   value. Until a reply arrives keep the setting.
+4. Unverified: whether the headset answers an unsolicited call from us as it does the
+   official one (the bind step is the risk), and the other two methods the PC calls beside
+   it. A first run should log the reply's N, y and the head height above it.
+
+### Not established
+
+- The meaning of the `u16` in the reply header, the answers to the other two calls, and the
+  axes of the polygon's x/z relative to the pose axes (the 120 Hz outlier).
+- That the 72 Hz sessions' low head heights (0.56 to 0.94 m) are a seated user rather than
+  a different floor definition.
