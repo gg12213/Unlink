@@ -17,7 +17,7 @@ use unlink_tls::Randomness;
 use crate::commands::{EXIT_INVALID_INPUT, EXIT_RUNTIME};
 use crate::discovery::{Advertisement, Responder};
 use crate::identity::load_or_create;
-use crate::listener::{NetEvent, Outcome, run_pairing};
+use crate::listener::{NetEvent, Outcome, run_pairing_held};
 use crate::mdns_io::{MulticastSocket, serve};
 use crate::pairing_driver::{DriverConfig, Notice, OfficialInviteOk, PairingDriver};
 use crate::pairing_machine::{Secret64, Timeouts};
@@ -165,10 +165,10 @@ fn run(address: Ipv4Addr, port: u16, launch_port: u16, out: &mut impl Write) -> 
         }
         Notice::Paired(_) | Notice::Failed(_) => {}
     };
-    let result = run_pairing(listener, tx.clone(), &rx, 10_000, make, &mut shown);
+    let result = run_pairing_held(listener, tx.clone(), &rx, 10_000, make, &mut shown);
 
     let code = match result.map_err(|e| format!("listener failed: {e}")) {
-        Ok(Outcome::Paired(p)) => {
+        Ok((Outcome::Paired(p), held)) => {
             let record = TrustRecord::from_outcome(&p, now_unix() as u64);
             crate::trust::SecretStore::save(&trust, &record)
                 .map_err(|e| format!("paired, but the trust record could not be saved: {e}"))?;
@@ -179,10 +179,15 @@ fn run(address: Ipv4Addr, port: u16, launch_port: u16, out: &mut impl Write) -> 
             );
             let _ = out.flush();
             serve_launch(launch_listener, tx, &rx, out);
+            // Held open until the launch session ends: the headset closes its side as soon as ours
+            // does, and then no longer offers Launch.
+            for s in &held {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
             Ok(0)
         }
-        Ok(Outcome::Failed(f)) => Err(f.guidance()),
-        Ok(Outcome::Cancelled) => {
+        Ok((Outcome::Failed(f), _)) => Err(f.guidance()),
+        Ok((Outcome::Cancelled, _)) => {
             let _ = writeln!(out, "Cancelled. Nothing was paired.");
             Ok(0)
         }

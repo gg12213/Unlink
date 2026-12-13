@@ -20,6 +20,10 @@ use crate::listener::{Conn, NetEvent, close, spawn_acceptor, spawn_reader};
 /// First byte of the headset's raw client socket: the built-in frame class.
 const RAW_FIRST_BYTE: u8 = 0x10;
 
+/// Launch sockets get ids above any pairing socket, so late events from the pairing readers
+/// (which share the channel) can never match a launch socket.
+const LAUNCH_ID_BASE: u64 = 1 << 32;
+
 /// Frames seen on topic channels, keyed by `(class, channel)`.
 pub type TopicCounts = BTreeMap<(u8, u8), u64>;
 const MAX_POLL: Duration = Duration::from_millis(250);
@@ -56,7 +60,7 @@ pub fn run_launch(
     let mut conns: HashMap<u64, Conn> = HashMap::new();
     let mut correlator = Correlator::expecting(correlator_timeout_ms, RAW_FIRST_BYTE);
     let mut active: Option<Active> = None;
-    let mut next_id = 1u64;
+    let mut next_id = LAUNCH_ID_BASE;
     let mut outcome: Option<LaunchOutcome> = None;
     let (mut last_summary, mut last_counts) = (0u64, BTreeMap::new());
 

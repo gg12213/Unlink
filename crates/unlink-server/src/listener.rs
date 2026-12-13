@@ -55,15 +55,42 @@ struct Active<E: InviteOkEncoder> {
 }
 
 /// Run one pairing attempt on `listener`. `make_driver(now_ms)` builds a fresh
-/// driver when a pair of sockets is ready. Returns when the attempt ends.
+/// driver when a pair of sockets is ready. Returns when the attempt ends; every socket is
+/// closed first.
 pub fn run_pairing<E: InviteOkEncoder>(
+    listener: TcpListener,
+    tx: Sender<NetEvent>,
+    rx: &Receiver<NetEvent>,
+    correlator_timeout_ms: u64,
+    make_driver: impl FnMut(u64) -> PairingDriver<E>,
+    on_notice: &mut dyn FnMut(&Notice),
+) -> io::Result<Outcome> {
+    let (outcome, held) = run_pairing_held(
+        listener,
+        tx,
+        rx,
+        correlator_timeout_ms,
+        make_driver,
+        on_notice,
+    )?;
+    for s in &held {
+        let _ = s.shutdown(Shutdown::Both);
+    }
+    Ok(outcome)
+}
+
+/// Like [`run_pairing`], but after a successful pairing the headset's sockets are returned still
+/// open. The official PC keeps the control session up after `ProcessRecovered`; closing it
+/// at once made the headset close its side and grey out Launch (hardware-observed). The caller
+/// must hold the sockets for as long as the session should look alive, and must not read them.
+pub fn run_pairing_held<E: InviteOkEncoder>(
     listener: TcpListener,
     tx: Sender<NetEvent>,
     rx: &Receiver<NetEvent>,
     correlator_timeout_ms: u64,
     mut make_driver: impl FnMut(u64) -> PairingDriver<E>,
     on_notice: &mut dyn FnMut(&Notice),
-) -> io::Result<Outcome> {
+) -> io::Result<(Outcome, Vec<TcpStream>)> {
     let stop = Arc::new(AtomicBool::new(false));
     let acceptor = spawn_acceptor(listener, tx.clone(), Arc::clone(&stop))?;
 
@@ -226,11 +253,10 @@ pub fn run_pairing<E: InviteOkEncoder>(
     }
 
     stop.store(true, Ordering::Relaxed);
-    for c in conns.values() {
-        let _ = c.stream.shutdown(Shutdown::Both);
-    }
     let _ = acceptor.join();
-    Ok(outcome.expect("loop exits only with an outcome"))
+    let outcome = outcome.expect("loop exits only with an outcome");
+    let held = conns.into_values().map(|c| c.stream).collect();
+    Ok((outcome, held))
 }
 
 #[allow(clippy::too_many_arguments)]
