@@ -18,6 +18,7 @@ pub mod launch;
 pub mod mdns;
 pub mod pairing;
 pub mod pairing_code;
+pub mod ripc;
 pub mod slice;
 pub mod transport;
 

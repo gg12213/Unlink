@@ -19,6 +19,7 @@ use unlink_proto::launch::{
     EchoBody, build_stream_code_generation, build_stream_ok, read_invite_session,
 };
 use unlink_proto::pairing::build_pairing;
+use unlink_proto::ripc::{self, Capabilities, KIND_CONFIRM, KIND_PC_OFFER, StartupReceiver};
 use unlink_proto::transport::FrameDecoder;
 
 /// Where the handshake stands.
@@ -89,9 +90,18 @@ impl Failure {
     }
 }
 
+/// Progress of the RUNTIMEIPC startup exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeIpc {
+    OfferSent,
+    HeadsetOfferReceived,
+    ConfirmSent,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Notice {
     Reached(Stage),
+    RuntimeIpc(RuntimeIpc),
     Failed(Failure),
 }
 
@@ -129,6 +139,12 @@ pub struct ControlSession {
     failure: Option<Failure>,
     deadline: Option<u64>,
     topics: BTreeMap<(u8, u8), u64>,
+    local_caps: Capabilities,
+    ripc_receiver: StartupReceiver,
+    peer_caps: Option<Capabilities>,
+    ripc_started: bool,
+    ripc_confirmed: bool,
+    ripc_seq: u32,
 }
 
 impl ControlSession {
@@ -143,7 +159,25 @@ impl ControlSession {
             echo_id: 1,
             failure: None,
             topics: BTreeMap::new(),
+            local_caps: Capabilities {
+                ids: ripc::PC_CAPABILITY_IDS.to_vec(),
+                system_id: 1,
+                process_id: 0,
+                transport_name: ripc::TRANSPORT_NAME.to_vec(),
+            },
+            ripc_receiver: StartupReceiver::new(),
+            peer_caps: None,
+            ripc_started: false,
+            ripc_confirmed: false,
+            ripc_seq: 0,
         }
+    }
+
+    /// Set the endpoint identity announced to the headset (random per run; never logged).
+    pub fn with_runtime_identity(mut self, system_id: u64, process_id: u32) -> Self {
+        self.local_caps.system_id = system_id;
+        self.local_caps.process_id = process_id;
+        self
     }
 
     pub fn stage(&self) -> Stage {
@@ -182,6 +216,14 @@ impl ControlSession {
                     .topics
                     .entry((frame.header.class, frame.header.channel))
                     .or_default() += 1;
+                if frame.header.channel == ripc::RUNTIMEIPC {
+                    if let Some(caps) = self.ripc_receiver.receive(&frame) {
+                        self.peer_caps = Some(caps);
+                        out.notices
+                            .push(Notice::RuntimeIpc(RuntimeIpc::HeadsetOfferReceived));
+                        self.finish_ripc(&mut out);
+                    }
+                }
                 continue;
             }
             match Builtin::parse(&frame) {
@@ -306,10 +348,47 @@ impl ControlSession {
                 }
                 if stage == Stage::AwaitEcho {
                     self.advance(now_ms, Stage::Established, out);
+                    self.start_topics(out);
                 }
             }
             (_, got) => self.fail(Failure::Unexpected { got, stage }, out),
         }
+    }
+
+    /// Begin the topics once the handshake is done: audio control and our RUNTIMEIPC offer.
+    fn start_topics(&mut self, out: &mut Output) {
+        for f in ripc::audio_control_startup() {
+            out.to_peer.extend(f.encode());
+        }
+        self.send_ripc(KIND_PC_OFFER, self.local_caps.clone(), out);
+        self.ripc_started = true;
+        out.notices.push(Notice::RuntimeIpc(RuntimeIpc::OfferSent));
+        self.finish_ripc(out);
+    }
+
+    fn send_ripc(&mut self, kind: u16, caps: Capabilities, out: &mut Output) {
+        let body = caps.encode().expect("capability lists are short");
+        let frames = ripc::message_frames(self.ripc_seq, kind, &body).expect("small body");
+        self.ripc_seq += 4;
+        for f in frames {
+            out.to_peer.extend(f.encode());
+        }
+    }
+
+    /// Confirm once both our offer is out and the headset's has arrived.
+    fn finish_ripc(&mut self, out: &mut Output) {
+        let (true, false, Some(peer)) = (
+            self.ripc_started,
+            self.ripc_confirmed,
+            self.peer_caps.as_ref(),
+        ) else {
+            return;
+        };
+        let ids = ripc::negotiate(&self.local_caps, peer);
+        self.ripc_confirmed = true;
+        self.send_ripc(KIND_CONFIRM, Capabilities::ids_only(ids), out);
+        out.notices
+            .push(Notice::RuntimeIpc(RuntimeIpc::ConfirmSent));
     }
 
     fn send_echo_request(&mut self, now_ms: u64, out: &mut Output) {
@@ -346,6 +425,7 @@ mod tests {
         let mut d = FrameDecoder::new();
         d.push(bytes);
         std::iter::from_fn(|| d.next_frame())
+            .filter(|f| (f.header.class, f.header.channel) == (builtin::CLASS, builtin::CHANNEL))
             .map(|f| Builtin::parse(&f).unwrap())
             .collect()
     }
@@ -400,12 +480,98 @@ mod tests {
         assert_eq!(s.stage(), Stage::AwaitEcho);
         // The first Echo from the headset (a request, even an empty one) completes the handshake.
         let out = s.on_bytes(20, &quest(4, MessageType::Echo, vec![]));
-        assert_eq!(out.notices, [Notice::Reached(Stage::Established)]);
+        assert_eq!(
+            out.notices,
+            [
+                Notice::Reached(Stage::Established),
+                Notice::RuntimeIpc(RuntimeIpc::OfferSent)
+            ]
+        );
         assert!(
-            out.to_peer.is_empty(),
-            "an unreadable request body is not answered"
+            frames(&out.to_peer).is_empty(),
+            "an unreadable request body is not answered; only topics start"
         );
         assert_eq!(s.next_deadline(), None);
+    }
+
+    fn headset_offer(seq: u32) -> Vec<u8> {
+        let caps = Capabilities {
+            ids: vec![1, 2],
+            system_id: 99,
+            process_id: 7,
+            transport_name: b"link".to_vec(),
+        };
+        ripc::message_frames(seq, ripc::KIND_HEADSET_OFFER, &caps.encode().unwrap())
+            .unwrap()
+            .iter()
+            .flat_map(Frame::encode)
+            .collect()
+    }
+
+    fn topic_frames(bytes: &[u8]) -> Vec<Frame> {
+        let mut d = FrameDecoder::new();
+        d.push(bytes);
+        std::iter::from_fn(|| d.next_frame()).collect()
+    }
+
+    #[test]
+    fn topics_start_when_established_and_confirm_after_the_headset_offer() {
+        let mut s = ControlSession::new(Timeouts::default(), 0).with_runtime_identity(5, 6);
+        handshake(&mut s);
+        let started = s.on_bytes(20, &quest(4, MessageType::Echo, vec![]));
+        assert!(
+            started
+                .notices
+                .contains(&Notice::RuntimeIpc(RuntimeIpc::OfferSent))
+        );
+        let sent = topic_frames(&started.to_peer);
+        let tags: Vec<_> = sent.iter().map(|f| f.header.channel).collect();
+        assert_eq!(tags, [0x1a, 0x1a, 0x1f, 0x1f, 0x1f, 0x1f]);
+        assert_eq!(sent[5].header.class, 0x18, "capabilities body");
+        let out = s.on_bytes(30, &headset_offer(0));
+        assert_eq!(
+            out.notices,
+            [
+                Notice::RuntimeIpc(RuntimeIpc::HeadsetOfferReceived),
+                Notice::RuntimeIpc(RuntimeIpc::ConfirmSent)
+            ]
+        );
+        let confirm = topic_frames(&out.to_peer);
+        let seqs: Vec<u32> = confirm
+            .iter()
+            .map(|f| u32::from_le_bytes(f.payload[..4].try_into().unwrap()))
+            .collect();
+        assert_eq!(seqs, [4, 5, 6, 7], "continues after our offer");
+        let kind = u16::from_le_bytes(confirm[2].payload[10..12].try_into().unwrap());
+        assert_eq!(kind, ripc::KIND_CONFIRM);
+        // Only once.
+        assert!(s.on_bytes(40, &headset_offer(0)).to_peer.is_empty());
+    }
+
+    #[test]
+    fn a_headset_offer_arriving_with_the_echo_is_confirmed_too() {
+        let mut s = ControlSession::new(Timeouts::default(), 0);
+        handshake(&mut s);
+        let mut wire = quest(4, MessageType::Echo, vec![]);
+        wire.extend(headset_offer(0));
+        let out = s.on_bytes(20, &wire);
+        assert_eq!(
+            out.notices.last(),
+            Some(&Notice::RuntimeIpc(RuntimeIpc::ConfirmSent))
+        );
+    }
+
+    #[test]
+    fn runtime_ipc_frames_are_still_counted_and_never_panic_on_junk() {
+        let mut s = ControlSession::new(Timeouts::default(), 0);
+        handshake(&mut s);
+        s.on_bytes(20, &quest(4, MessageType::Echo, vec![]));
+        let junk = Frame::new(0x18, ripc::RUNTIMEIPC, vec![0xff; 8])
+            .unwrap()
+            .encode();
+        assert!(s.on_bytes(30, &junk).to_peer.is_empty());
+        assert_eq!(s.topic_counts().get(&(0x18, 0x1f)), Some(&1));
+        assert!(!s.is_finished());
     }
 
     #[test]

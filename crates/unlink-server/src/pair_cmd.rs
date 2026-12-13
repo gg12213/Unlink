@@ -214,6 +214,9 @@ fn serve_launch(
             Notice::Reached(s) => {
                 let _ = writeln!(o, "Launch: {}.", s.describe());
             }
+            Notice::RuntimeIpc(r) => {
+                let _ = writeln!(o, "Launch: runtime IPC {r:?}.");
+            }
             Notice::Failed(Failure::HeadsetClosed(Stage::Established)) => {}
             Notice::Failed(f) => {
                 let _ = writeln!(o, "Launch ended: {}", f.guidance());

@@ -197,7 +197,12 @@ fn start_session(
         return None;
     };
     tracing::debug!(client, server, "launch sockets correlated");
-    let mut session = ControlSession::new(timeouts, now_ms);
+    // A random endpoint identity per session; it is sent to the headset and never logged.
+    let mut id = [0u8; 8];
+    getrandom::fill(&mut id).expect("system randomness");
+    let system_id = u64::from_le_bytes(id).max(1);
+    let mut session =
+        ControlSession::new(timeouts, now_ms).with_runtime_identity(system_id, std::process::id());
     let buffered = conns
         .get_mut(&client)
         .map(|c| std::mem::take(&mut c.pending))
