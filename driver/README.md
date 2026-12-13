@@ -53,13 +53,13 @@ Edit `resources/settings/default.vrsettings` in the installed driver folder (res
 | key | default | meaning |
 |---|---|---|
 | `floor_offset_m` | 1.6 | Height added to every pose. The headset's origin is at eye level, so this stands in for the floor until the headset's own floor level is found. Set it to your eye height. |
-| `controller_prediction_gain`, `head_prediction_gain` | 0.5, 0.7 | Scale on the velocities SteamVR extrapolates with. 0 turns prediction off; lower if movement overshoots. |
+| `controller_prediction_gain`, `head_prediction_gain` | 0.5, 0 | Scale on the velocities SteamVR extrapolates with. 0 turns prediction off. The head is 0 on purpose: SteamVR then renders with exactly a pose the driver published, which can be echoed back to the headset precisely (this is how ALVR keeps head tracking steady). A head gain above 0 makes the echoed pose approximate and the picture swim. |
 | `velocity_smoothing` | 0.4 | 0.05 to 1: how fast the velocity estimate follows new samples (lower is smoother). |
 | `pose_age_compensation` | 1.0 | 0 to 1: how much of a sample's age SteamVR is told to extrapolate over. |
 | `intra_only` | 0 | 1: every picture a keyframe (the safe, low-quality mode that was verified first). 0: predicted pictures, far more efficient; this ran on the headset at 3840x2080 without being reported broken. |
 | `min_qp` | 14 | Starting quality floor (lower is sharper, 0 to 51). A picture over the 255,000-byte limit raises it by 2 to 4 and rebuilds the encoder, so each scene settles at the lowest floor that fits; with `intra_only` 1 it is fixed (use 36). |
-| `render_lead_ms` | 20 | SteamVR renders each picture for a moment a little in the future, using the head velocity the driver gave it. The pose sent back with each picture is moved the same distance ahead (scaled by `head_prediction_gain`), so the headset corrects the right amount. Too small or too large makes the picture swim when the head moves; try 10 to 40. |
-| `render_pose_age_ms` | 0 | Older head pose to start from (ms). Normally 0. |
+| `render_lead_ms` | 0 | Only used with a head gain above 0: moves the echoed pose ahead along the motion, like SteamVR's extrapolation. |
+| `render_pose_age_ms` | 10 | How long before a picture reaches the driver SteamVR picked the head pose it rendered with (the app's render time plus the compositor). The echoed pose is the one published this long ago. If the world swims when you move your head, try 6, 8, 12, 14; the right value makes it hold still. |
 | `fps`, `bitrate_mbps` | 72, 100 | Frame rate (also announced as the display refresh rate; match the server's `--refresh-hz`) and encoder bitrate. |
 | `eye_width`, `eye_height` | 1920, 2080 | Picture size per eye (the stream is both eyes side by side). Rounded to 16. The headset's panel is 2064x2208 per eye; the official client at its highest setting sends about 2700x2900 per eye. Larger costs GPU time. |
 

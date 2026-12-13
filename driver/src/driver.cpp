@@ -340,14 +340,14 @@ public:
             g_eye_w = uint32_t(ew + 8) / 16 * 16;
             g_eye_h = uint32_t(eh + 8) / 16 * 16;
         }
-        render_pose_age_ms_.store(setting_float("render_pose_age_ms", 0.f, 0.f, 100.f));
-        render_lead_ms_ = setting_float("render_lead_ms", 20.f, 0.f, 60.f);
+        render_pose_age_ms_.store(setting_float("render_pose_age_ms", 10.f, 0.f, 100.f));
+        render_lead_ms_ = setting_float("render_lead_ms", 0.f, 0.f, 60.f);
         floor_offset_ = setting_float("floor_offset_m", 1.6f, -3.f, 3.f);
         // Prediction. SteamVR extrapolates each pose from its timestamp to the moment of display
         // using the velocities given here, so noisy or too-large velocities overshoot. All of these
         // can be tuned in the driver settings; 0 gain turns prediction off.
         controller_gain_ = setting_float("controller_prediction_gain", 0.5f, 0.f, 2.f);
-        head_gain_ = setting_float("head_prediction_gain", 0.7f, 0.f, 2.f);
+        head_gain_ = setting_float("head_prediction_gain", 0.f, 0.f, 2.f);
         age_compensation_ = setting_float("pose_age_compensation", 1.0f, 0.f, 1.f);
         const double alpha = setting_float("velocity_smoothing", 0.4f, 0.05f, 1.f);
         head_motion_.set_alpha(alpha);
@@ -463,7 +463,7 @@ private:
         return err == vr::VRSettingsError_None && std::isfinite(v) && v >= lo && v <= hi ? v : fallback;
     }
 
-    float floor_offset_ = 0.f, controller_gain_ = 0.5f, head_gain_ = 0.7f, age_compensation_ = 1.f;
+    float floor_offset_ = 0.f, controller_gain_ = 0.5f, head_gain_ = 0.f, age_compensation_ = 1.f;
     dev::Motion head_motion_, left_motion_, right_motion_;
 
     void pose_loop() {
@@ -479,7 +479,12 @@ private:
                 lost = false;
                 const auto& t = snap.tracking;
                 const int64_t held = int64_t(now - snap.received_ns);
-                headset_.Publish(shape(dev::to_driver_pose(t.head.pose, t.head.valid, t.age_ns, held, 0.0), head_motion_, t.head.pose.time_ns, t.head.valid, head_gain_));
+                // The way ALVR does it: SteamVR gets the sample itself with no velocity, so the pose it
+                // renders with is exactly a pose we published and can echo back. With a head gain above
+                // 0 SteamVR extrapolates and the echoed pose can only be approximate.
+                auto head_pose = shape(dev::to_driver_pose(t.head.pose, t.head.valid, t.age_ns, held, 0.0), head_motion_, t.head.pose.time_ns, t.head.valid, head_gain_);
+                if (head_gain_ == 0.f) head_pose.poseTimeOffset = 0.0;
+                headset_.Publish(head_pose);
                 {
                     std::lock_guard<std::mutex> lock(head_mutex_);
                     head_ = t.head;
@@ -584,8 +589,8 @@ private:
     std::atomic<float> pose_age_ms_{0.f};
     bool meta_was_down_ = false;
     dev::HeadHistory history_;
-    std::atomic<float> render_pose_age_ms_{0.f};
-    float render_lead_ms_ = 20.f;
+    std::atomic<float> render_pose_age_ms_{10.f};
+    float render_lead_ms_ = 0.f;
     ulnk::link::HeadEntry head_;
     uint64_t last_report_ = 0;
 };
