@@ -62,4 +62,5 @@ milestone needs them. Docs in `docs/` here are the public sanitized subset.
 ## Status
 
 Milestone 1 (done): CLI skeleton and the transport/slice/control/pairing-code codecs.
-Next: Cap'n Proto message layer, discovery, then the pairing state machine and credential store.
+Milestone 2 (done): single-segment Cap'n Proto reader/builder and typed pairing messages (no `InviteOk`: it needs a captured template; see `pairing.rs`).
+Next: discovery, then the pairing state machine and credential store.
