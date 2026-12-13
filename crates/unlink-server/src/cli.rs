@@ -41,8 +41,6 @@ pub enum Command {
     /// List headsets seen on the local network (not available: headsets do not advertise).
     Devices,
     /// Pair with a headset, confirming the on-screen code.
-    /// This build stops after the secure connection and the headset's first message: the
-    /// reply that lets pairing finish is not implemented yet, so no pairing is stored.
     Pair {
         /// This PC's IPv4 address on the headset's network.
         #[arg(long)]

@@ -259,6 +259,32 @@ impl Builder {
         self
     }
 
+    fn point_to_end(&mut self, index: usize, kind_and_size: u64) {
+        assert!(index < self.ptr_words, "pointer slot outside struct");
+        let slot = 1 + self.data_words + index;
+        let offset = self.words.len() as i64 - (slot as i64 + 1);
+        self.words[slot] = ((offset as u32 as u64) << 2) & 0xffff_ffff | kind_and_size;
+    }
+
+    /// Store `values` as a `List(UInt16)` in root pointer slot `index`.
+    pub fn set_u16_list(&mut self, index: usize, values: &[u16]) -> &mut Self {
+        self.point_to_end(index, 1 | (3 << 32) | ((values.len() as u64) << 35));
+        self.words.extend(values.chunks(4).map(|c| {
+            c.iter()
+                .enumerate()
+                .fold(0u64, |w, (i, v)| w | (u64::from(*v) << (16 * i)))
+        }));
+        self
+    }
+
+    /// Store a one-data-word, no-pointer struct holding `value` in its first
+    /// four bytes, in root pointer slot `index`.
+    pub fn set_u32_struct(&mut self, index: usize, value: u32) -> &mut Self {
+        self.point_to_end(index, 1 << 32);
+        self.words.push(u64::from(value));
+        self
+    }
+
     /// Serialize with the 8-byte segment table.
     pub fn finish(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(8 + self.words.len() * WORD);

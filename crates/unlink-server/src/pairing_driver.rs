@@ -27,11 +27,7 @@ use crate::pairing_machine::{
 /// First field of the outer header, mirrored from what the headset sends (note 11 section 10.2).
 const OUTER_FIELD0: u16 = 0x0110;
 
-/// Builds the Cap'n Proto body of `InviteOk`.
-///
-/// The official message can only be reproduced from a captured template (note
-/// 11 sections 14 and 24), which this repository must not contain, so the
-/// default is [`UnavailableInviteOk`]. A later milestone supplies a real encoder.
+/// Builds the Cap'n Proto body of `InviteOk`. A trait so tests can inject faults.
 pub trait InviteOkEncoder {
     fn encode(
         &self,
@@ -41,13 +37,34 @@ pub trait InviteOkEncoder {
     ) -> Result<Vec<u8>, String>;
 }
 
-/// Encoder that reports the missing feature instead of sending something wrong.
+/// The real encoder: [`unlink_proto::pairing::build_invite_ok`].
 #[derive(Debug, Default, Clone, Copy)]
-pub struct UnavailableInviteOk;
+pub struct OfficialInviteOk;
 
-impl InviteOkEncoder for UnavailableInviteOk {
+impl InviteOkEncoder for OfficialInviteOk {
+    fn encode(
+        &self,
+        session_type: u16,
+        session_id: u64,
+        commitment: &[u8; 32],
+    ) -> Result<Vec<u8>, String> {
+        Ok(unlink_proto::pairing::build_invite_ok(
+            session_type,
+            session_id,
+            commitment,
+        ))
+    }
+}
+
+/// Test encoder that always fails, to exercise the failure path.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FailingInviteOk;
+
+#[cfg(test)]
+impl InviteOkEncoder for FailingInviteOk {
     fn encode(&self, _: u16, _: u64, _: &[u8; 32]) -> Result<Vec<u8>, String> {
-        Err("InviteOk encoding is not available in this build".into())
+        Err("encoder refused".into())
     }
 }
 
@@ -428,7 +445,7 @@ mod tests {
 
     #[test]
     fn tls_stage_times_out_and_then_ignores_input() {
-        let mut d = PairingDriver::new(config(), UnavailableInviteOk, 100);
+        let mut d = PairingDriver::new(config(), FailingInviteOk, 100);
         assert_eq!(d.next_deadline(), Some(10_100));
         assert!(d.tick(10_099).notices.is_empty());
         let out = d.tick(10_100);
@@ -440,7 +457,7 @@ mod tests {
 
     #[test]
     fn garbage_during_tls_fails_with_an_alert() {
-        let mut d = PairingDriver::new(config(), UnavailableInviteOk, 0);
+        let mut d = PairingDriver::new(config(), FailingInviteOk, 0);
         let out = d.on_bytes(1, &[0xde, 0xad, 0xbe, 0xef, 0, 0]);
         assert_eq!(out.to_peer[0], 21, "a fatal alert record is sent");
         assert!(matches!(
@@ -452,12 +469,12 @@ mod tests {
 
     #[test]
     fn cancel_and_peer_loss_before_tls_completes_are_terminal() {
-        let mut d = PairingDriver::new(config(), UnavailableInviteOk, 0);
+        let mut d = PairingDriver::new(config(), FailingInviteOk, 0);
         assert_eq!(
             d.cancel(1).notices,
             vec![Notice::Failed(DriverFailure::Pairing(Failure::Cancelled))]
         );
-        let mut d = PairingDriver::new(config(), UnavailableInviteOk, 0);
+        let mut d = PairingDriver::new(config(), FailingInviteOk, 0);
         assert!(matches!(
             d.peer_closed(1).notices.as_slice(),
             [Notice::Failed(_)]
@@ -466,12 +483,12 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_invite_ok_says_so() {
+    fn failing_encoder_reports_its_error() {
         assert!(
-            UnavailableInviteOk
+            FailingInviteOk
                 .encode(1, 2, &[0; 32])
                 .unwrap_err()
-                .contains("not available")
+                .contains("refused")
         );
     }
 }

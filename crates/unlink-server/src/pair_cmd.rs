@@ -1,11 +1,10 @@
 //! `unlink pair`: advertise, accept the headset's two sockets, run the pairing
 //! driver, and show the confirmation code for the user to compare.
 //!
-//! This build cannot finish pairing: `InviteOk` encoding is unavailable (see
-//! [`crate::pairing_driver::UnavailableInviteOk`]), so the command ends with an
-//! explicit error after the headset's first message and stores nothing. It is
-//! still useful as a hardware check of discovery, the headset's TLS acceptance
-//! and its `Invite`.
+//! Pairing can complete end to end against a simulated headset (see
+//! `tests/split_relay.rs`). Against a real headset it is unverified: the
+//! `InviteOk` bytes and the Pairing-after-confirmation ordering are untested on
+//! hardware, so a failure there is expected to be informative, not a bug report.
 
 use std::io::{BufRead, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -20,7 +19,7 @@ use crate::discovery::{Advertisement, Responder};
 use crate::identity::load_or_create;
 use crate::listener::{NetEvent, Outcome, run_pairing};
 use crate::mdns_io::{MulticastSocket, serve};
-use crate::pairing_driver::{DriverConfig, Notice, PairingDriver, UnavailableInviteOk};
+use crate::pairing_driver::{DriverConfig, Notice, OfficialInviteOk, PairingDriver};
 use crate::pairing_machine::{Secret64, Timeouts};
 use crate::trust::{Slot, TrustRecord, TrustStore, open_raw_store};
 
@@ -128,7 +127,7 @@ fn run(address: Ipv4Addr, port: u16, out: &mut impl Write) -> Result<u8, String>
                 timeouts: Timeouts::default(),
                 tls_timeout_ms: 15_000,
             },
-            UnavailableInviteOk,
+            OfficialInviteOk,
             now_ms,
         )
     };

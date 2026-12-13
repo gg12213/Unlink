@@ -86,6 +86,39 @@ impl InviteAck {
     }
 }
 
+/// Values in `InviteOk` pointer 1 (`List(UInt16)`). Observed unchanged in one official PC
+/// message; their meaning is unknown, so they are sent as observed. [I]
+pub const INVITE_OK_PROFILE: [u16; 5] = [1, 3, 2, 4, 8];
+
+/// The one `u32` in `InviteOk` pointer 2's one-word struct. Observed in one official message;
+/// meaning unknown, sent as observed. [I]
+pub const INVITE_OK_FLAGS: u32 = 0xffff_fffe;
+
+/// Byte offset of `sessionId` in the `InviteOk` data section (data word 10).
+const INVITE_OK_SESSION_ID_OFFSET: usize = 80;
+
+/// PC -> Quest `InviteOk`: root data15/ptr4, 224 bytes with the segment table (240 framed).
+///
+/// Layout, decoded from one official message and written here without any captured bytes:
+/// u16 `sessionType` @0 and u64 `sessionId` @80 in the data words (all other data words are
+/// zero); ptr0 = 32-byte `Data` holding the SHA-256 commitment to the server value that
+/// `CodeGeneration` later reveals ([V], section 33: the headset rejects a wrong one); ptr1 =
+/// `List(UInt16)` [`INVITE_OK_PROFILE`]; ptr2 = one-word struct [`INVITE_OK_FLAGS`]; ptr3 null.
+/// Objects are placed in the order the official message uses (list, data, struct).
+///
+/// Status: layout [V] by structure against that one message and by round-trip tests; whether
+/// a headset accepts these bytes is unverified here. The profile and flags constants may
+/// depend on the headset's `Invite`; that dependence has not been explored.
+pub fn build_invite_ok(session_type: u16, session_id: u64, commitment: &[u8; 32]) -> Vec<u8> {
+    let mut b = Builder::new(15, 4);
+    b.set_u16(0, session_type)
+        .set_u64(INVITE_OK_SESSION_ID_OFFSET, session_id)
+        .set_u16_list(1, &INVITE_OK_PROFILE)
+        .set_bytes(0, commitment)
+        .set_u32_struct(2, INVITE_OK_FLAGS);
+    b.finish()
+}
+
 /// PC -> Quest `CodeGeneration` on the TLS pairing channel (root data2/ptr1, 104-byte body).
 /// [V]: ptr0 is the 64-byte server value. [I]: sessionType u16 @0 and sessionId u64 @8 in the
 /// data words, by analogy with `Bye`; confirm against a live run before relying on them.
@@ -166,6 +199,49 @@ mod tests {
 
     fn value(seed: u8) -> [u8; VALUE_LEN] {
         std::array::from_fn(|i| seed.wrapping_add(i as u8))
+    }
+
+    #[test]
+    fn invite_ok_has_the_official_shape() {
+        let commitment: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let bytes = build_invite_ok(1, 0x1122_3344_5566_7788, &commitment);
+        assert_eq!(bytes.len(), 224, "240 bytes once framed");
+        let w = |i: usize| u64::from_le_bytes(bytes[8 + i * 8..16 + i * 8].try_into().unwrap());
+        assert_eq!(&bytes[..8], &[0, 0, 0, 0, 27, 0, 0, 0]);
+        assert_eq!(w(0), 0x0004_000f_0000_0000, "root: data 15, ptrs 4");
+        assert_eq!(w(1), 1, "sessionType");
+        assert_eq!(w(11), 0x1122_3344_5566_7788, "sessionId, segment word 11");
+        assert_eq!(
+            w(16),
+            0x0000_0102_0000_0015,
+            "ptr0: 32-byte list, 5 words on"
+        );
+        assert_eq!(w(17), 0x0000_002b_0000_0009, "ptr1: 5 x u16, 2 words on");
+        assert_eq!(
+            w(18),
+            0x0000_0001_0000_001c,
+            "ptr2: 1-word struct, 7 words on"
+        );
+        assert_eq!(w(19), 0, "ptr3 null");
+        assert_eq!(w(20), 0x0004_0002_0003_0001);
+        assert_eq!(w(21), 8);
+        assert_eq!(&bytes[8 + 22 * 8..8 + 26 * 8], &commitment);
+        assert_eq!(w(26), 0xffff_fffe);
+    }
+
+    #[test]
+    fn invite_ok_round_trips_through_the_reader() {
+        let commitment = server_value_commitment(&value(9));
+        let bytes = build_invite_ok(1, 77, &commitment);
+        let root = Message::parse(&bytes).unwrap().root().unwrap();
+        assert_eq!((root.data_words(), root.pointer_count()), (15, 4));
+        assert_eq!((root.u16_at(0), root.u64_at(80)), (1, 77));
+        assert_eq!(root.byte_list_ptr(0).unwrap().unwrap(), &commitment);
+        assert_eq!(
+            root.struct_ptr(2).unwrap().unwrap().u32_at(0),
+            INVITE_OK_FLAGS
+        );
+        assert!(root.struct_ptr(3).unwrap().is_none());
     }
 
     #[test]

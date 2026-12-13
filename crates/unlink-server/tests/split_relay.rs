@@ -20,33 +20,13 @@ use unlink_proto::pairing::{parse_code_generation_value, parse_pairing_port};
 use unlink_proto::pairing_code::ConfirmationCode;
 use unlink_server::listener::{NetEvent, Outcome, run_pairing};
 use unlink_server::pairing_driver::{
-    DriverConfig, DriverFailure, InviteOkEncoder, Notice, PairingDriver,
+    DriverConfig, DriverFailure, Notice, OfficialInviteOk, PairingDriver,
 };
 use unlink_server::pairing_machine::{Failure, Secret64, Timeouts};
 use unlink_tls::{Randomness, identity_from_key};
 
 const NOW: i64 = 1_700_000_000;
 const SESSION_ID: u64 = 0x5eed_1234;
-
-struct FakeInviteOk;
-
-impl InviteOkEncoder for FakeInviteOk {
-    fn encode(
-        &self,
-        session_type: u16,
-        session_id: u64,
-        commitment: &[u8; 32],
-    ) -> Result<Vec<u8>, String> {
-        assert_eq!((session_type, session_id), (1, SESSION_ID));
-        assert_eq!(
-            commitment,
-            &unlink_proto::pairing::server_value_commitment(&[7; 64])
-        );
-        let mut b = Builder::new(2, 0);
-        b.set_u16(0, session_type).set_u64(8, session_id);
-        Ok(b.finish())
-    }
-}
 
 struct Env {
     dir: std::path::PathBuf,
@@ -107,7 +87,7 @@ impl Env {
     fn driver(
         &self,
         trusted: Option<[u8; 32]>,
-    ) -> impl FnMut(u64) -> PairingDriver<FakeInviteOk> + use<> {
+    ) -> impl FnMut(u64) -> PairingDriver<OfficialInviteOk> + use<> {
         let key = self.server_key.clone();
         move |now| {
             PairingDriver::new(
@@ -120,7 +100,7 @@ impl Env {
                     timeouts: Timeouts::default(),
                     tls_timeout_ms: 10_000,
                 },
-                FakeInviteOk,
+                OfficialInviteOk,
                 now,
             )
         }
