@@ -7,6 +7,7 @@
     "eye_height": 1088,
     "bitrate_mbps": 100,
     "floor_offset_m": 1.6,
+    "render_pose_age_ms": 8.0,
     "controller_prediction_gain": 0.5,
     "head_prediction_gain": 0.7,
     "velocity_smoothing": 0.4,

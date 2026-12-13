@@ -334,6 +334,7 @@ public:
             g_eye_w = uint32_t(ew + 8) / 16 * 16;
             g_eye_h = uint32_t(eh + 8) / 16 * 16;
         }
+        render_pose_age_ms_ = setting_float("render_pose_age_ms", 8.f, 0.f, 100.f);
         floor_offset_ = setting_float("floor_offset_m", 1.6f, -3.f, 3.f);
         // Prediction. SteamVR extrapolates each pose from its timestamp to the moment of display
         // using the velocities given here, so noisy or too-large velocities overshoot. All of these
@@ -417,7 +418,11 @@ private:
     // an approximation, to be measured on hardware.
     ulnk::link::HeadEntry head_for_frame() {
         std::lock_guard<std::mutex> lock(head_mutex_);
-        return head_;
+        // The pose from `render_pose_age_ms` ago: SteamVR picked the pose it rendered with before
+        // the picture reached Present. Tunable (driver settings) because it is measured by eye.
+        const int64_t age = int64_t(double(render_pose_age_ms_) * 1e6);
+        const auto entry = history_.at(int64_t(steady_ns()) - age);
+        return entry.valid ? entry : head_;
     }
 
     // Raises the tracking origin from eye level to the floor and adds velocities for prediction.
@@ -462,6 +467,7 @@ private:
                 {
                     std::lock_guard<std::mutex> lock(head_mutex_);
                     head_ = t.head;
+                    history_.push(int64_t(steady_ns()), t.head);
                 }
                 left_.Publish(shape(dev::to_driver_pose(t.left.pose, t.left.pose_valid, t.age_ns, held, left_.pitch()), left_motion_, t.left.pose.time_ns, t.left.pose_valid, controller_gain_));
                 right_.Publish(shape(dev::to_driver_pose(t.right.pose, t.right.pose_valid, t.age_ns, held, right_.pitch()), right_motion_, t.right.pose.time_ns, t.right.pose_valid, controller_gain_));
@@ -480,6 +486,7 @@ private:
                 right_.release_input();
                 std::lock_guard<std::mutex> lock(head_mutex_);
                 head_ = {};
+                history_.clear();
                 log("Unlink tracking lost.");
             }
             Sleep(2);
@@ -512,6 +519,8 @@ private:
     std::thread pose_thread_;
     std::atomic<bool> running_{false};
     std::mutex head_mutex_;
+    dev::HeadHistory history_;
+    float render_pose_age_ms_ = 8.f;
     ulnk::link::HeadEntry head_;
     uint64_t last_report_ = 0;
 };

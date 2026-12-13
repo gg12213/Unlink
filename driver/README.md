@@ -58,6 +58,7 @@ Edit `resources/settings/default.vrsettings` in the installed driver folder (res
 | `pose_age_compensation` | 1.0 | 0 to 1: how much of a sample's age SteamVR is told to extrapolate over. |
 | `intra_only` | 1 | 1: every picture a keyframe (verified). 0: predicted pictures (efficient, unverified on the headset). |
 | `min_qp` | 36 | Quality floor that keeps one picture under the 262,140-byte frame limit; lower it only with `intra_only` 0. |
+| `render_pose_age_ms` | 8 | How old the head pose echoed with each picture is. SteamVR renders with a pose from before the picture is presented, and the headset reprojects from the echoed pose, so 0 (newest) makes the picture wobble when the head moves. Try 4 to 20 and keep what looks steadiest. |
 | `fps`, `bitrate_mbps` | 72, 100 | Frame rate and encoder bitrate. |
 | `eye_width`, `eye_height` | 960, 1088 | Picture size per eye (the stream is both eyes side by side, so the default is 1920x1088 in total, far below the headset's 2064x2208 per eye). Rounded to 16. Raise both for a sharper picture; a bigger picture needs `intra_only` 0 and a lower `min_qp` to fit the frame limit. Not yet tried on the headset above the default. |
 

@@ -2,6 +2,7 @@
 // Pure conversions from link types to OpenVR pose types. No OpenVR runtime calls, so the
 // tests can run without SteamVR.
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 #include "link/link_codec.h"
@@ -55,6 +56,39 @@ struct HandMask {
 // 0x01000000 as system (seen toggling on hardware).
 constexpr HandMask kLeftMask{0x100, 0x200, 0x400, 0x4000'0000, 0x4000'0000};
 constexpr HandMask kRightMask{0x1, 0x2, 0x4, 0, 0x0100'0000};
+
+// Recent head poses with the time the driver received each. SteamVR renders a picture with a pose
+// from before the picture is presented, so the pose echoed to the headset (which reprojects from
+// it) must be an older one, or the picture wobbles when the head moves.
+class HeadHistory {
+public:
+    void clear() { count_ = 0; }
+    void push(int64_t time_ns, const link::HeadEntry& head) {
+        entries_[next_] = {time_ns, head};
+        next_ = (next_ + 1) % kSize;
+        if (count_ < kSize) ++count_;
+    }
+    // The newest entry received at or before `time_ns`; the oldest one if all are newer; an
+    // invalid entry if there are none.
+    link::HeadEntry at(int64_t time_ns) const {
+        const Item* best = nullptr;
+        for (size_t i = 0; i < count_; ++i) {
+            const Item& e = entries_[(next_ + kSize - 1 - i) % kSize];  // newest first
+            best = &e;
+            if (e.time_ns <= time_ns) break;
+        }
+        return best ? best->head : link::HeadEntry{};
+    }
+
+private:
+    static constexpr size_t kSize = 512;
+    struct Item {
+        int64_t time_ns = 0;
+        link::HeadEntry head;
+    };
+    Item entries_[kSize];
+    size_t next_ = 0, count_ = 0;
+};
 
 // Velocity estimates from consecutive samples, so SteamVR can predict forward to the moment a
 // frame is shown instead of drawing the last sample (which feels smoothed and late). Light

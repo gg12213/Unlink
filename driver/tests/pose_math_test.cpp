@@ -78,6 +78,21 @@ int main() {
         CHECK(std::fabs(a.vecVelocity[0] - speed) < 1e-9);
     }
     CHECK(kLeftMask.system != 0 && kRightMask.system == 0x01000000);
+    {
+        ulnk::device::HeadHistory h;
+        CHECK(!h.at(100).valid);
+        for (int i = 0; i < 10; ++i) {
+            ulnk::link::HeadEntry e;
+            e.valid = true;
+            e.pose.position[0] = float(i);
+            h.push(int64_t(i) * 1000, e);
+        }
+        CHECK(h.at(9000).pose.position[0] == 9.f);   // newest
+        CHECK(h.at(5500).pose.position[0] == 5.f);   // newest not after the time
+        CHECK(h.at(-10).pose.position[0] == 0.f);    // all newer: the oldest
+        for (int i = 10; i < 2000; ++i) h.push(int64_t(i) * 1000, ulnk::link::HeadEntry{});  // wraps
+        CHECK(h.at(1999000).pose.position[0] == 0.f);
+    }
 
     return failures == 0 ? 0 : 1;
 }
