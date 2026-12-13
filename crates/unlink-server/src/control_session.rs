@@ -655,6 +655,7 @@ impl ControlSession {
             },
             timestamp_ns: (now as i64).saturating_add(offset),
             fov_tangents: FrameInfo::UNIT_FOV,
+            pose: self.latest_poses.as_ref().and_then(|p| p.head),
         };
         // Parameter sets travel with the first frame only.
         let current;

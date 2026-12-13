@@ -113,6 +113,9 @@ pub struct FrameInfo {
     pub timestamp_ns: i64,
     /// Field-of-view tangents for both eyes (observed order); each must be in `(0, 10)`.
     pub fov_tangents: [f32; 8],
+    /// The head pose this frame was rendered for (headset clock). With it the headset reprojects
+    /// the picture to the current head pose; without it the picture is head-locked.
+    pub pose: Option<crate::tracking::Pose>,
 }
 
 impl FrameInfo {
@@ -139,8 +142,18 @@ pub fn metadata(info: &FrameInfo, image: &Image) -> Result<[u8; METADATA_LEN], P
     put(0, &((2u64 << 48) | (18u64 << 32)).to_le_bytes());
     put(8, &info.frame_index.to_le_bytes());
     put(16, &info.mesh_id.to_le_bytes());
-    put(32, &1.0f32.to_le_bytes()); // unit quaternion w when no pose is attached
-    put(48, &info.timestamp_ns.to_le_bytes());
+    match info.pose {
+        Some(p) => {
+            for (i, v) in p.orientation.iter().chain(&p.position).enumerate() {
+                put(20 + 4 * i, &v.to_le_bytes());
+            }
+            put(48, &p.timestamp_ns.to_le_bytes());
+        }
+        None => {
+            put(32, &1.0f32.to_le_bytes()); // unit quaternion w when no pose is attached
+            put(48, &info.timestamp_ns.to_le_bytes());
+        }
+    }
     put(56, &[0, 3]);
     put(58, &1u16.to_le_bytes());
     put(60, &0u32.to_le_bytes());
@@ -346,6 +359,30 @@ mod tests {
     }
 
     #[test]
+    fn an_attached_pose_replaces_the_identity_and_carries_its_own_clock() {
+        let image = split_annex_b(&stream()).unwrap();
+        let pose = crate::tracking::Pose {
+            orientation: [0.1, 0.2, 0.3, 0.9],
+            position: [1.0, 2.0, 3.0],
+            timestamp_ns: 777,
+        };
+        let info = FrameInfo {
+            frame_index: 1,
+            mesh_id: 0,
+            timestamp_ns: 1_000_000_000,
+            fov_tangents: FrameInfo::UNIT_FOV,
+            pose: Some(pose),
+        };
+        let m = metadata(&info, &image).unwrap();
+        let f = |o: usize| f32::from_le_bytes(m[o..o + 4].try_into().unwrap());
+        let t = |o: usize| i64::from_le_bytes(m[o..o + 8].try_into().unwrap());
+        assert_eq!([f(20), f(24), f(28), f(32)], [0.1, 0.2, 0.3, 0.9]);
+        assert_eq!([f(36), f(40), f(44)], [1.0, 2.0, 3.0]);
+        assert_eq!(t(48), 777, "pose time, headset clock");
+        assert_eq!(t(80), 1_000_000_000, "frame time is separate");
+    }
+
+    #[test]
     fn metadata_fields_land_at_their_offsets() {
         let image = split_annex_b(&stream()).unwrap();
         let info = FrameInfo {
@@ -353,6 +390,7 @@ mod tests {
             mesh_id: 3,
             timestamp_ns: 1_000_000_000,
             fov_tangents: FrameInfo::UNIT_FOV,
+            pose: None,
         };
         let m = metadata(&info, &image).unwrap();
         let u64_at = |o: usize| u64::from_le_bytes(m[o..o + 8].try_into().unwrap());
@@ -385,6 +423,7 @@ mod tests {
             mesh_id: 0,
             timestamp_ns: 5,
             fov_tangents: FrameInfo::UNIT_FOV,
+            pose: None,
         };
         let chunks = frame_chunks(&info, &image).unwrap();
         assert_eq!(
