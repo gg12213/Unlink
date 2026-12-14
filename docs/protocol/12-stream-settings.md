@@ -447,8 +447,10 @@ headset sends one large RUNTIMEIPC message:
   response), sent on the same service object the PC binds to a few milliseconds earlier. It
   is the reply to a call the PC makes on method hash `be3bd83e` (an 8-byte body: `05 00`,
   the hash, `60 01`). The PC makes that call twice and the headset answers twice with the
-  same polygon; in the same burst the PC also calls `0ac30c68` and `3c15a462` (same shape)
-  and gets no kind-2 reply in the captures (the answers, if any, are not visible).
+  same polygon; in the same burst the PC also calls `0ac30c68` and `3c15a462` (same shape).
+  **Correction (fourth pass): those two calls do get kind-2 replies**; they were hidden by
+  my first grouping because small replies end in a class 0x10 frame. See the call layout
+  below.
 - **Layout of the reply body** (4308 bytes in the 120 Hz capture, 4668 in the others):
   an 11-byte header `05 00 01`, a 4-byte type hash that is constant across captures and
   devices (`b1e632de`), a `u16` (742 or 900; meaning unknown) and `19 00`; then **N points of
@@ -511,3 +513,155 @@ the constant y and ignoring x/z.
   axes of the polygon's x/z relative to the pose axes (the 120 Hz outlier).
 - That the 72 Hz sessions' low head heights (0.56 to 0.94 m) are a seated user rather than
   a different floor definition.
+
+## Fourth pass: the exact RUNTIMEIPC call and reply layout
+
+Source: the 120 Hz capture, cross-checked against two older-plugin captures (same order, 28-byte
+raw header, other counters). All offsets are measured; values below are **invented**. Status
+**[V]** = seen identically in every capture that has the exchange; **[I]** = inferred.
+
+### One message = four transport frames on topic 0x1f
+
+Every frame is `class | 0x1f | words u16 | payload`, and every payload starts with the topic's
+per-direction frame sequence `seq u32le` (+1 per frame, so a message uses four consecutive
+values; the PC's and the headset's counters are independent). After `seq`:
+
+| frame | payload after `seq` | fields that vary |
+|---|---|---|
+| A announce | `00000000 02000000` | none |
+| B offer | `00000000 01000000 H B` (each u32) | `H` = raw-header size = **0x20 (32)** for this plugin (0x1c, i.e. a 0x36 first byte, in the older one); `B` = unpadded body size |
+| C raw header | `H` bytes, see below | kind, body size, handle, counter, method |
+| D body | `B` bytes, then pad `01` up to a multiple of 4 | method hash, flag byte, arguments |
+
+Frames A to C are class 0x10. D is class 0x18 (padded) when `B` is not a multiple of 4, and
+class 0x10 when it is (replies of 8, 12 or 16 bytes did so); do not key on the class, key on
+"the frame after C". A body larger than one frame is simply a larger D (4,312 bytes for the
+polygon reply fits one frame).
+
+### Raw header (frame C), 32 bytes after `seq`
+
+| offset | size | field | PC call | headset reply |
+|---|---|---|---|---|
+| 0 | 1 | length byte | `3e` (2 x 31) | `3e` |
+| 1 | 4 | kind u32 | **2** (call) | **2** (response) |
+| 5 | 4 | body size u32 (= `B`) | 7 | size of the reply body (0x18, 0x10, 0x09, 0x10d3 ...) |
+| 9 | 8 | object handle u64 | the session handle | **the same handle** |
+| 17 | 1 | zero | `00` | `00` |
+| 18 | 4 | call counter u32 | N | **the same N** |
+| 22 | 4 | method hash u32 | `be3bd83e` etc. | **the same hash** |
+| 26 | 6 | flags | `00 00 00 00 00 00` | `00 01 00 00 00 00` (byte 27 = 1) |
+
+So a reply is matched to its call by (handle, counter); the method hash repeats it. The reply is
+the PC call with the body replaced and byte 27 set. **[V]**
+
+### Call body (frame D), PC to headset
+
+`B` = 7: `05 00 | method u32 | 60`, then pad `01`. Constant bytes `05 00` and `60`. The three
+methods in the start burst take no arguments; a later method (`c7966cec`, 3rd cycle of the
+burst) has `B` = 12: the same 7 bytes with an extra u32 argument (value changes per capture).
+**[V]**
+
+### Reply body, headset to PC
+
+`05 00 01 | type u32 | data...` (constant `05 00 01`). The type hash identifies the reply
+object, not the method:
+
+| call | reply `B` | reply body after `05 00 01` |
+|---|---|---|
+| `0ac30c68` | 0x18 (24) | type `4b9dd9b1`, then 8 bytes `20 08 22 09 00..`, 8 bytes again (two small values, constant across calls) |
+| `be3bd83e` | 0x10d3 (4307) in the capture, `B` varies with N | type `b1e632de`, `u16`, `19 00`, N x (f32 x, y, z), pad `01` (see the previous section) |
+| `3c15a462` | 0x10 (16) | type `f0134527`, then 5 bytes (a small struct) |
+
+### Where the handle comes from
+
+- It first appears in the **PC's second kind-1 lookup** (raw header kind **1**, body size 244,
+  counter 2), in header bytes 9 to 16, and the headset's 164-byte kind-1 reply echoes it
+  (same position, counter 2). It is not in the PC's kind-4 bind (that header has another
+  value and counter 0), nor in any headset message that precedes the lookup (I searched the
+  headset's first messages, including the 13 KB state table and the kind-5 message, for it).
+  So it is **chosen by the PC**: low u32 differs per session, high u32 is small (7 or 8 in
+  the captures). **[V]** that it is first seen from the PC; **[I]** that it is PC-generated
+  (random). I cannot show the generator.
+- The **first** kind-1 lookup (counter 1) uses a different, constant-looking handle
+  (`080000f0 08000000`, same in all three captures; the headset's 13 KB table echoes it). Its
+  body is byte-identical to the second lookup's (244 bytes: service names `...systemdriver`,
+  `...VrRuntimeService` with their method-hash lists). It looks like a root/registry handle;
+  the second lookup, with the PC's own handle, creates the session object. **[I]**
+- Nothing in the headset's 164-byte reply provides a handle to the PC: its body is a table of
+  4-byte-length-prefixed method hashes (starting `01000000 eaaa7bf4 01 04000000 1ee66ecb
+  00000000 04000000 bfdb5b57 ...`), a trailer `de02`, and its raw header repeats the PC's handle
+  with flags `00 01 00 00 00 00`. **To make calls, the PC must reuse the handle it put in its
+  own second lookup.** Earlier text above that called the handle "the per-session object handle
+  from the bind reply" should be read that way.
+
+### The start burst, in order (120 Hz capture; seconds from capture start, P = PC, Q = headset)
+
+| t (s) | dir | what | counter |
+|---|---|---|---|
+| 4.974 | P | kind 4 bind, body 96 B (the two service names), handle = a different value | 0 |
+| 4.975 | P | kind 1 lookup #1, body 244 B, root handle `080000f0..` | 1 |
+| 4.985 | Q | kind 1 reply (13,436 B state-type table), same root handle | 1 |
+| 4.987 | Q | kind 5, 24 B body | - |
+| 4.989 | P | kind 1 lookup #2, body 244 B, **the PC's handle** | 2 |
+| 4.990 | Q | kind 20 (916 B full state record), then kinds 7 and 19 periodically | - |
+| 4.995 | Q | kind 1 reply, 164 B, echoes handle and counter 2 | 2 |
+| 4.995 | P | kind 17, body 16 B (`24 00 <i64 timestamp> 01`), handle, counter 0 | 0 |
+| 4.999 | P | kind 2 call `0ac30c68` | 3 |
+| 5.002 | Q | reply (24 B) | 3 |
+| 5.002 | P | call `be3bd83e` | 4 |
+| 5.005 | Q | reply, polygon | 4 |
+| 5.006 | P | call `3c15a462` | 5 |
+| 5.009 | Q | reply (16 B) | 5 |
+| 5.010 - 5.019 | P/Q | the same three calls again | 6, 7, 8 |
+| later | P | `c7966cec` with a u32 argument | 9 |
+
+- **Counter**: starts at 3 after the lookup (lookups use 1 and 2); +1 per call, shared across
+  methods, no gaps for calls. In the older-plugin captures the first call had counter 0x0d
+  (launch capture) or 3 (rollback capture): do not hard-code 3, start from the lookup's counter
+  plus 1.
+- **Serial**: each call is sent only after the previous reply started to arrive (1 to 4 ms
+  after the reply); the headset never had two calls outstanding. A client can do the same: send
+  the call, wait for the matching reply by (handle, counter), then the next. Whether the headset
+  tolerates pipelining is untested.
+- **Two `be3bd83e` calls**: identical except for the counter and the frame sequence numbers;
+  the two polygon replies are byte-identical in the body. One call is enough for the floor
+  (the official one repeats the cycle, reason unknown; it could be a refresh).
+- The kind-17 "periodic stamp" before the calls and the state-sync stream are not needed by
+  the calls as far as the captures show, but I cannot say the headset would answer without
+  the lookups: the minimal faithful sequence is **kind-4 bind, lookup #1, lookup #2, wait for
+  the 164-byte reply, calls**. **[I]**
+
+### Hand-built example (invented values)
+
+Handle `d4c3b2a1 08000000`, counter 3, frame sequence starting at `0x40`, call to `be3bd83e`:
+
+```
+A  frame: 10 1f 03 00 | 40000000 | 00000000 02000000
+B  frame: 10 1f 05 00 | 41000000 | 00000000 01000000 20000000 07000000
+C  frame: 10 1f 09 00 | 42000000 |
+          3e | 02000000 | 07000000 | d4c3b2a108000000 | 00 | 03000000 | be3bd83e | 000000000000
+D  frame: 18 1f 03 00 | 43000000 | 0500 be3bd83e 60 01
+```
+
+(`words` is the payload length in 4-byte words including `seq`: A 3, B 5, C 9, D 3; class 0x18
+means the last byte is padding.) The reply, with the headset's own sequence numbers (here
+starting `0x90`) and an invented 28-point polygon (unpadded body = 11 header bytes + 28 x 12 = 347 = `0x15b`, plus one pad byte):
+
+```
+A: 10 1f 03 00 | 90000000 | 00000000 02000000
+B: 10 1f 05 00 | 91000000 | 00000000 01000000 20000000 5b010000
+C: 10 1f 09 00 | 92000000 |
+   3e | 02000000 | 5b010000 | d4c3b2a108000000 | 00 | 03000000 | be3bd83e | 000100000000
+D: 18 1f .. .. | 93000000 | 0500 01 b1e632de <u16> 1900 <28 x 3 f32 LE> 01(pad)
+```
+
+Match by handle `d4c3b2a108000000` and counter 3. The floor is the (identical) `y` of every
+point. **[V]** layout from the captures; the example itself is hand-built, not captured, and no
+unsolicited call by this implementation has been tried on a headset.
+
+### Not established (fourth pass)
+
+- How the PC picks its handle (random, hash, counter) and whether any value is accepted.
+- Whether lookups #1 and #2, or only #2, are required before calls; whether the kind-4 bind
+  can be skipped.
+- Meanings of the reply bodies of `0ac30c68` and `3c15a462`, and of kind 17.
