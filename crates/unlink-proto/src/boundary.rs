@@ -73,7 +73,7 @@ mod tests {
     fn body(y: f32, n: usize) -> Vec<u8> {
         let mut b = vec![0x05, 0x00, 0x01, 1, 2, 3, 4, 0x86, 0x02, 0x19, 0x00];
         for i in 0..n {
-            let t = i as f32 / n as f32 * 6.28;
+            let t = i as f32 / n as f32 * std::f32::consts::TAU;
             for v in [t.cos(), y, t.sin()] {
                 b.extend(v.to_le_bytes());
             }
