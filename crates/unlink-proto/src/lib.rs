@@ -24,6 +24,7 @@ pub mod media;
 pub mod pairing;
 pub mod pairing_code;
 pub mod ripc;
+pub mod ripc_call;
 pub mod slice;
 pub mod tracking;
 pub mod transport;
