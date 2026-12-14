@@ -665,3 +665,208 @@ unsolicited call by this implementation has been tried on a headset.
 - Whether lookups #1 and #2, or only #2, are required before calls; whether the kind-4 bind
   can be skipped.
 - Meanings of the reply bodies of `0ac30c68` and `3c15a462`, and of kind 17.
+
+## Fifth pass: the start burst, byte for byte
+
+Everything the PC sends on topic 0x1f between the two startup messages (already in
+`unlink-proto::ripc`) and the first call: the **bind**, **lookup #1**, **lookup #2** and the
+**kind-17 stamp**. Frame and header layout is as in the fourth pass. **How checked**: a small
+builder written from the fields below reproduces these four messages **byte for byte** in all
+three captures that have them (one 0x3e/32-byte-header plugin, two 0x36/28-byte-header
+plugins), with each capture's own handle, counter and timestamp. **[V]**. Nothing here has been
+tried against a headset by us. All hash-looking values are written **in wire byte order**.
+
+### Common shape of the three request bodies: tagged records
+
+A kind-4 or kind-1 body is a list of records, then a terminator:
+
+```
+record     = value_len u32le | tag [4 bytes, wire order] | value [value_len bytes]
+terminator = 00 00 00 00                       (four zero bytes, inside the body size)
+string     = len u32le | ASCII bytes           (no NUL)
+```
+
+Body size field (header bytes 5 to 8, and offer `B`) is the sum of the records plus the
+terminator; a `01` pad byte follows only when that is not a multiple of 4. The tags look like
+hashes of field names; they are **not** the call method hashes (none of `0ac30c68`, `be3bd83e`, `3c15a462`
+appears in the 164-byte reply either). All tag values below were identical in every capture. **[V]**
+
+### Message 1: bind (kind 4)
+
+Header (after `seq`, 32 bytes): `3e` | kind `04000000` | body size `5f000000` (95) | handle (8) |
+`00` | counter `00000000` | method `00000000` | flags `00 00 00 00 00 00`.
+(28-byte plugin: length byte `36`, last field 2 flag bytes.) Offer: `H` = 0x20 (0x1c), `B` = 95.
+
+- **Handle**: a value of its own, **not** reused later: low u32 random per session, high u32
+  a small number (7, 7 and 5 in the three captures). Counter 0 and method 0 always.
+- **Body (95 + 1 pad = 96)**, constant in every capture:
+
+| bytes | record |
+|---|---|
+| `1b000000` `289f04c1` | value_len 27, tag `289f04c1`; value = string `com.oculus.systemdriver` (`17000000` + 23 ASCII) |
+| `30000000` `00defe74` | value_len 48, tag `00defe74`; value = string `com.oculus.vrruntimeservice.VrRuntimeService` (`2c000000` + 44 ASCII) |
+| `00000000` | terminator |
+| `01` | pad |
+
+No hashes, flags or per-session values inside the body. **[V]**
+
+### Messages 2 and 3: lookup #1 and #2 (kind 1)
+
+Header: `3e` | kind `01000000` | body size | handle | `00` | counter | method `00000000` | six
+zero flag bytes. Body size is **244** for the 32-byte-header plugin and **183** (+1 pad) for the
+28-byte one: the older plugin lacks the last two records.
+
+Body records, in order (value bytes in wire order):
+
+| # | value_len | tag | value |
+|---|---|---|---|
+| 1 | 27 | `289f04c1` | string `com.oculus.systemdriver` |
+| 2 | 31 | `fb18636a` | string `com.oculus.vrruntimeservice` (`1b000000` + 27) |
+| 3 | 24 | `f3447798` | string `RuntimeServiceServer` (`14000000` + 20) |
+| 4 | 8 | `e9fecb69` | string `link` |
+| 5 | 4 | `ed62717f` | u32 `0f000000` (15) |
+| 6 | 4 | `db636931` | u32 0 |
+| 7 | 1 | `1b124072` | u8 `00` |
+| 8 | 4 | `02bc41e7` | u32 5 |
+| 9 | 4 | `ac0f0a47` | u32 0 |
+| 10 | 20 | `d0fdb0e5` | five u32: `10000000 05000000 00000000 01000000 01000000` (32-byte-header plugin only) |
+| 11 | 25 | `20f4678a` | `15000000 01 03d7ad93 ec19adb5 02 00 01 08000000 00000000 00` (opaque; 32-byte-header plugin only) |
+| - | - | - | terminator `00000000` |
+
+Records 5 to 11 are opaque constants (meaning unknown); send them as written. **#1 and #2 have
+byte-identical bodies** (and the same body size). They differ only in the header:
+
+| | lookup #1 | lookup #2 |
+|---|---|---|
+| handle | **root handle** (below) | **the PC's session handle** (below) |
+| counter | the first counter (see rule below) | previous + 1 |
+
+### Handle layout rule
+
+Observed handles (u64 little-endian, so the "low u32" is the first four wire bytes):
+
+| handle | low u32 | high u32 |
+|---|---|---|
+| bind | random per session | N-1 |
+| root (lookup #1) | `0xf0000000` OR N (wire `NN 00 00 f0`) | N |
+| session (lookup #2, all later calls and stamps) | random per session | N |
+
+with N = 8, 8, 6 in the three captures (so bind high = 7, 7, 5). The high u32 is therefore
+**not constant**: it is the same small number in the root and session handles and one less in
+the bind handle, and it differs by session/plugin build (the two 28-byte-header captures have
+N = 8 and 6, the 32-byte one 8). Whether the headset checks it, or whether it is a counter the
+PC keeps (e.g. objects it created in this process), is **not established**; the safe choice is
+to follow the pattern with a fixed N (say 8, the value seen in the newest plugin) and a random
+low u32. The low u32 of the session handle looks random (no relation to anything earlier);
+the headset only echoed it. **[V]** pattern, **[I]** that it is not verified by the headset.
+
+### Counter rule
+
+Bind and stamps carry counter 0. Lookups and calls share one counter that goes up by 1 per
+message: 1, 2, then calls 3 to 8 and `c7966cec` at 9 (the 32-byte-header capture; the rollback capture also starts 1, 2, 3); but
+the other 28-byte capture started at 12, 13, then calls 14 and on. Start value is therefore
+**not constant**; the reply echoes whatever you send, so any start is expected to work, but
+only 1 and 12 have been seen.
+
+### Message 4: kind-17 stamp
+
+Header: `3e` | kind `11000000` | body size `0f000000` (15) | session handle | `00` | counter
+`00000000` | **field at 22: `a8030500`** (`c8030500` in the two older captures; constant within a
+session, meaning unknown, 4 bytes) | six zero bytes. Body (15 + 1 pad = 16):
+
+```
+24 00 | 4e c1 3f bd | 10 | i64 timestamp, little-endian | 01 (pad)
+```
+
+`24 00 4ec13fbd 10` is constant. The i64 is a **nanosecond clock**: negative in all captures
+(about -2.3e13, -1.8e11 and -3.0e11), rising in step with real time (successive stamps in
+one session differ by 0.2, 0.5 and 1.8 ms, matching the gaps between sends). Its zero point is
+not known (it could be the PC's steady clock minus the headset clock, or a monotonic clock minus an
+offset). The PC sent four stamps in the first burst: one right after the 164-byte reply
+and before the first call, two after the second cycle of calls and one after `c7966cec`. **[V]** structure, **[I]** that it is
+a clock; **not established** what the headset does with it, or whether zero or no stamp is
+accepted.
+
+### What the PC waits for, and the minimum sequence
+
+Observed PC order (counters in brackets):
+
+1. bind (0), then **immediately** lookup #1 (c), 1 ms later, without waiting for the headset;
+2. headset: kind-1 reply to #1 (13 KB table, echoing root handle and c) arrives about 10 ms later;
+3. PC sends lookup #2 (c+1) about 4 ms **after** that reply started arriving, not before;
+4. headset kind-20 state record starts, then the **164-byte kind-1 reply** (echoing the session
+   handle and c+1, flags `00 01 00 00 00 00`);
+5. PC sends a kind-17 stamp right after that reply (same millisecond), then call `0ac30c68`
+   (c+2) about 4 ms later, and so on (fourth pass).
+
+Minimum I would send (this exact order was seen, nothing else is proven needed): **bind,
+lookup #1, wait for the kind-1 reply with the root handle, lookup #2, wait for the kind-1 reply
+with the session handle and counter c+1, send one stamp, then the call.** Whether lookup #1
+may be skipped, or the waits shortened, is untested. Do not start the calls before the
+164-byte reply. The headset's replies start with its own frame sequence numbers; the PC must
+not reuse its sequence numbers from the startup messages: in the capture the bind starts at
+seq 8 because the two startup messages took seq 0 to 7.
+
+### Worked example (invented values, byte exact)
+
+Invented: bind handle low `44332211` high 8; root `090000f0` / 9; session low `8d7c6b5a` / 9;
+lookup counters 1 and 2; stamp field `a8030500`, timestamp -1,000,000,000 ns; frame seq starting
+at 8. Each line is one transport frame (`class 1f words16` first, then payload); the **spaces
+inside a line are only line breaks for reading**.
+
+```
+## 1 bind (seq 8..11)
+101f0300 080000000000000002000000
+101f0500 09000000 0000000001000000 20000000 5f000000
+101f0900 0a000000 3e 04000000 5f000000 4433221108000000 00 00000000 00000000 000000000000
+181f1900 0b000000 1b000000289f04c117000000636f6d2e6f63756c75732e73797374656d647269766572
+          3000000000defe742c000000636f6d2e6f63756c75732e767272756e74696d65736572766963652e
+          567252756e74696d6553657276696365 00000000 01
+
+## 2 lookup #1 (seq 12..15), handle 090000f009000000, counter 1
+101f0300 0c0000000000000002000000
+101f0500 0d000000 0000000001000000 20000000 f4000000
+101f0900 0e000000 3e 01000000 f4000000 090000f009000000 00 01000000 00000000 000000000000
+101f3e00 0f000000 <body 244 bytes, below, no pad>
+
+## 3 lookup #2 (seq 16..19), handle 8d7c6b5a09000000, counter 2
+101f0300 100000000000000002000000
+101f0500 11000000 0000000001000000 20000000 f4000000
+101f0900 12000000 3e 01000000 f4000000 8d7c6b5a09000000 00 02000000 00000000 000000000000
+101f3e00 13000000 <the same 244-byte body>
+
+## 4 stamp (seq 20..23), handle 8d7c6b5a09000000, counter 0
+101f0300 140000000000000002000000
+101f0500 15000000 0000000001000000 20000000 0f000000
+101f0900 16000000 3e 11000000 0f000000 8d7c6b5a09000000 00 00000000 a8030500 000000000000
+181f0500 17000000 24004ec13fbd10 003665c4ffffffff 01
+```
+
+The 244-byte lookup body (spaces mark records):
+
+```
+1b000000 289f04c1 17000000636f6d2e6f63756c75732e73797374656d647269766572
+1f000000 fb18636a 1b000000636f6d2e6f63756c75732e767272756e74696d6573657276696365
+18000000 f3447798 1400000052756e74696d6553657276696365536572766572
+08000000 e9fecb69 040000006c696e6b
+04000000 ed62717f 0f000000
+04000000 db636931 00000000
+01000000 1b124072 00
+04000000 02bc41e7 05000000
+04000000 ac0f0a47 00000000
+14000000 d0fdb0e5 1000000005000000000000000100000001000000
+19000000 20f4678a 150000000103d7ad93ec19adb5020001080000000000000000
+00000000
+```
+
+(The 28-byte-header plugin: header length byte `36`, `H` = 0x1c, flags 2 bytes, body without
+records 10 and 11 plus a `01` pad, body size 183; the bind body is the same.) The `words`
+field is the payload length in 4-byte words including `seq`: 3, 5, 9, then 25 for the bind body
+(4 + 95 + 1 pad), 62 (0x3e) for the lookups (4 + 244), 5 for the stamp (4 + 15 + 1).
+
+### Not established (fifth pass)
+
+- Whether the headset validates the high u32 of the handles, the random low u32, or the stamp
+  value; whether lookup #1, the bind or the stamps can be dropped.
+- The meaning of records 5 to 11, the `a8030500` / `c8030500` header field and the clock origin.
+- Behaviour of the older plugin's reply sizes (the 164-byte reply is 152 bytes there).
