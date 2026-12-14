@@ -66,6 +66,12 @@ metres, headset tracking space), `time_ns` (i64, headset clock). A **head entry*
 | `0x0012` | `Haptic` | device u8 (0 left, 1 right), 3 zero bytes, duration s f32, frequency Hz f32, amplitude f32 (0..1) |
 | `0x0030` | `Bye` | empty |
 
+Server to driver, in addition to `Welcome`, `Reject`, `Tracking`, `Status` and `KeyframeRequest`:
+
+| type | name | body |
+|---|---|---|
+| `0x0023` | `Floor` | floor height in the headset's tracking space, metres, f32 (finite, at most 20 in magnitude). Sent when the headset reports its boundary; the driver lowers its origin by this much. Golden vector: `1.5` is `08000000230000000000c03f`. |
+
 `Frame.data` is one HEVC access unit in Annex B form. Keyframes must carry VPS, SPS and PPS. The
 render pose is the head pose the picture was rendered for: the driver should echo the `Tracking`
 head pose it used, unchanged (including its `time_ns`), so the headset can reproject. Send

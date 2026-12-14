@@ -134,6 +134,12 @@ pub enum Notice {
     },
     /// A fresh tracking snapshot for the driver (at most every 4 ms).
     Tracking(Box<unlink_proto::driver_link::Tracking>),
+    /// The headset reported the height of the floor in its tracking space (metres), and how
+    /// many outline points the boundary had.
+    Floor {
+        y_m: f32,
+        points: usize,
+    },
     /// The test tone started.
     ToneStarted,
     /// The loudest microphone sample in the last second (signed 16-bit scale).

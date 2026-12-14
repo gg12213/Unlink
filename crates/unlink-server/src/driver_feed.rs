@@ -205,6 +205,9 @@ impl DriverFeed {
                 self.set_state(LinkState::Starting);
                 self.link.send(Message::KeyframeRequest);
             }
+            Notice::Floor { y_m, .. } => {
+                self.link.send(Message::Floor { y_m: *y_m });
+            }
             Notice::StillImageSent => self.set_state(LinkState::Streaming),
             Notice::FrameTooLarge { .. } => {
                 // A skipped picture breaks the prediction chain: wait for a fresh keyframe.

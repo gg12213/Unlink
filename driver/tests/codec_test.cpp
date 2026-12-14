@@ -91,6 +91,14 @@ int main() {
     CHECK(d.next(m) && m.kind == Kind::KeyframeRequest);
     CHECK(!d.next(m));
 
+    d.push(unhex("08000000230000000000c03f").data(), 12);
+    CHECK(d.next(m) && m.kind == Kind::Floor && m.floor_y == 1.5f);
+    {
+        Decoder bad;
+        bad.push(unhex("08000000230000000000c07f").data(), 12);  // NaN
+        CHECK(!bad.next(m) && bad.failed());
+    }
+
     // Byte-at-a-time delivery decodes the same message.
     {
         Decoder slow;

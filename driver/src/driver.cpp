@@ -343,6 +343,7 @@ public:
         render_pose_age_ms_.store(setting_float("render_pose_age_ms", 10.f, 0.f, 100.f));
         render_lead_ms_ = setting_float("render_lead_ms", 0.f, 0.f, 60.f);
         floor_offset_ = setting_float("floor_offset_m", 1.6f, -3.f, 3.f);
+        floor_from_headset_ = setting_float("floor_from_headset", 1.f, 0.f, 1.f) > 0.5f;
         // Prediction. SteamVR extrapolates each pose from its timestamp to the moment of display
         // using the velocities given here, so noisy or too-large velocities overshoot. All of these
         // can be tuned in the driver settings; 0 gain turns prediction off.
@@ -463,6 +464,8 @@ private:
         return err == vr::VRSettingsError_None && std::isfinite(v) && v >= lo && v <= hi ? v : fallback;
     }
 
+    bool floor_from_headset_ = true;
+    uint32_t floor_seen_ = 0;
     float floor_offset_ = 0.f, controller_gain_ = 0.5f, head_gain_ = 0.f, age_compensation_ = 1.f;
     dev::Motion head_motion_, left_motion_, right_motion_;
 
@@ -471,6 +474,15 @@ private:
         bool have = false, lost = true;
         while (running_.load()) {
             const LinkSnapshot snap = link_.snapshot();
+            if (floor_from_headset_ && snap.floor_revision != floor_seen_) {
+                // The headset reported where the floor is in its tracking space; that origin moves
+                // between sessions, so a fixed offset cannot be right.
+                floor_seen_ = snap.floor_revision;
+                floor_offset_ = -snap.floor_y;
+                char line[96];
+                std::snprintf(line, sizeof(line), "Unlink floor from the headset: %.3f m below the tracking origin.", double(snap.floor_y));
+                log(line);
+            }
             const uint64_t now = steady_ns();
             const bool fresh = snap.have_tracking && now - snap.received_ns <= kStaleNs;
             if (fresh && (!have || snap.tracking.sequence != last_sequence)) {

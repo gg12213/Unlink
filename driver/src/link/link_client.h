@@ -22,6 +22,8 @@ struct LinkSnapshot {
     bool have_tracking = false;
     TrackingMsg tracking;
     uint64_t received_ns = 0;  // local steady clock when `tracking` arrived
+    uint32_t floor_revision = 0;  // increments each time the server reports the floor; 0 = never
+    float floor_y = 0;            // floor height in the headset's tracking space (metres)
 };
 
 class LinkClient {

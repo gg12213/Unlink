@@ -238,6 +238,12 @@ bool LinkClient::serve(uintptr_t sock, const LinkTarget& target) {
             case Kind::KeyframeRequest:
                 keyframe_requested_ = true;
                 break;
+            case Kind::Floor: {
+                std::lock_guard<std::mutex> lock(mutex_);
+                snapshot_.floor_y = m.floor_y;
+                snapshot_.floor_revision += 1;
+                break;
+            }
             case Kind::Bye:
                 return welcomed;
             default:

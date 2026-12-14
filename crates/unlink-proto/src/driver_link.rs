@@ -26,6 +26,7 @@ const T_HAPTIC: u16 = 0x0012;
 const T_TRACKING: u16 = 0x0020;
 const T_STATUS: u16 = 0x0021;
 const T_KEYFRAME_REQUEST: u16 = 0x0022;
+const T_FLOOR: u16 = 0x0023;
 const T_BYE: u16 = 0x0030;
 
 /// Why the server refused a connection.
@@ -127,8 +128,13 @@ pub struct Haptic {
 
 #[derive(Clone, PartialEq)]
 pub enum Message {
-    Hello { token: [u8; TOKEN_LEN], pid: u32 },
-    Welcome { session: u64 },
+    Hello {
+        token: [u8; TOKEN_LEN],
+        pid: u32,
+    },
+    Welcome {
+        session: u64,
+    },
     Reject(RejectReason),
     StreamConfig(StreamConfig),
     Frame(Frame),
@@ -136,6 +142,11 @@ pub enum Message {
     Tracking(Tracking),
     Status(LinkState),
     KeyframeRequest,
+    /// Server to driver: the height of the floor in the headset's tracking space (metres), as
+    /// the headset reported it. The driver lowers its origin by this much.
+    Floor {
+        y_m: f32,
+    },
     Bye,
 }
 
@@ -152,6 +163,7 @@ impl std::fmt::Debug for Message {
             Message::Tracking(t) => write!(f, "Tracking {{ sequence: {} }}", t.sequence),
             Message::Status(s) => write!(f, "Status({s:?})"),
             Message::KeyframeRequest => f.write_str("KeyframeRequest"),
+            Message::Floor { y_m } => write!(f, "Floor {{ y_m: {y_m} }}"),
             Message::Bye => f.write_str("Bye"),
         }
     }
@@ -292,6 +304,13 @@ impl Message {
                 T_STATUS
             }
             Message::KeyframeRequest => T_KEYFRAME_REQUEST,
+            Message::Floor { y_m } => {
+                if !y_m.is_finite() || y_m.abs() > 20.0 {
+                    return Err(invalid("floor height out of range"));
+                }
+                w.f32(*y_m);
+                T_FLOOR
+            }
             Message::Bye => T_BYE,
         };
         let body = w.0;
@@ -517,6 +536,13 @@ pub fn decode_body(ty: u16, body: &[u8]) -> Result<Message, ProtoError> {
             Message::Status(s)
         }
         T_KEYFRAME_REQUEST => Message::KeyframeRequest,
+        T_FLOOR => {
+            let y_m = r.f32()?;
+            if !y_m.is_finite() || y_m.abs() > 20.0 {
+                return Err(invalid("floor height out of range"));
+            }
+            Message::Floor { y_m }
+        }
         T_BYE => Message::Bye,
         other => {
             return Err(ProtoError::Unsupported {
@@ -637,6 +663,7 @@ mod tests {
             Message::Tracking(tracking()),
             Message::Status(LinkState::Streaming),
             Message::KeyframeRequest,
+            Message::Floor { y_m: -0.621 },
             Message::Bye,
         ]
     }
@@ -685,6 +712,12 @@ mod tests {
             hex(&Message::KeyframeRequest.encode().unwrap()),
             "0400000022000000"
         );
+        assert_eq!(
+            hex(&Message::Floor { y_m: 1.5 }.encode().unwrap()),
+            "08000000230000000000c03f"
+        );
+        assert!(Message::Floor { y_m: f32::NAN }.encode().is_err());
+        assert!(Message::Floor { y_m: 99.0 }.encode().is_err());
         let frame = Message::Frame(Frame {
             frame_id: 1,
             keyframe: true,

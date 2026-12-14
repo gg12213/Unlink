@@ -11,6 +11,7 @@
 //! - [`pairing_code`]: the six-digit confirmation code math.
 
 pub mod audio;
+pub mod boundary;
 pub mod builtin;
 pub mod capnp;
 pub mod control;

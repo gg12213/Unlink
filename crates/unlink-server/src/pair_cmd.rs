@@ -605,6 +605,13 @@ fn serve_launch(
                     "Head: position {position_mm:?} mm, orientation {orientation_milli:?} (x y z w, thousandths)"
                 );
             }
+            Notice::Floor { y_m, points } => {
+                let _ = writeln!(
+                    o,
+                    "Floor: the headset reports it {:.3} m below the tracking origin ({points} boundary points).",
+                    y_m
+                );
+            }
             Notice::ToneStarted => {
                 let _ = writeln!(o, "Launch: test tone started (440 Hz, quiet).");
             }

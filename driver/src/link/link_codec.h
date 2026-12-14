@@ -27,6 +27,7 @@ enum class Type : uint16_t {
     Tracking = 0x0020,
     Status = 0x0021,
     KeyframeRequest = 0x0022,
+    Floor = 0x0023,
     Bye = 0x0030,
 };
 
@@ -195,7 +196,7 @@ inline std::vector<uint8_t> encode_keyframe_request() {
 // ---- decoding --------------------------------------------------------------------------
 
 // What the driver can receive.
-enum class Kind { Welcome, Reject, Tracking, Status, KeyframeRequest, Bye };
+enum class Kind { Welcome, Reject, Tracking, Status, KeyframeRequest, Floor, Bye };
 
 struct Message {
     Kind kind = Kind::Bye;
@@ -203,6 +204,7 @@ struct Message {
     RejectReason reject = RejectReason::Busy;
     TrackingMsg tracking;
     LinkState status = LinkState::Idle;
+    float floor_y = 0;  // Kind::Floor: floor height in the headset's tracking space, metres
 };
 
 // Incremental decoder. `push` bytes, then call `next` until it returns false. After `failed()`
@@ -300,6 +302,16 @@ private:
             if (n != 0) return false;
             out.kind = Kind::KeyframeRequest;
             return true;
+        case Type::Floor: {
+            if (n != 4) return false;
+            uint32_t bits = rd32(b);
+            float y;
+            std::memcpy(&y, &bits, 4);
+            if (!std::isfinite(y) || std::fabs(y) > 20.f) return false;
+            out.kind = Kind::Floor;
+            out.floor_y = y;
+            return true;
+        }
         case Type::Bye:
             if (n != 0) return false;
             out.kind = Kind::Bye;
