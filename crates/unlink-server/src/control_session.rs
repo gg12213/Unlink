@@ -352,6 +352,7 @@ pub struct ControlSession {
     haptic_seq: u32,
     /// Stops to send: `(due, hand)`.
     haptic_stops: Vec<(u64, u8)>,
+    haptic_reset_sent: bool,
     /// The picture sent next (and repeated until the source supplies a newer one).
     current: Option<Image>,
     current_pose: Option<unlink_proto::tracking::Pose>,
@@ -421,6 +422,7 @@ impl ControlSession {
             audio_source: None,
             haptic_seq: 0,
             haptic_stops: Vec::new(),
+            haptic_reset_sent: false,
             current: None,
             current_pose: None,
             current_size: None,
@@ -976,12 +978,24 @@ impl ControlSession {
             }
         }
         let mut sends: Vec<(u8, f32, f32)> = Vec::new();
+        if self.haptic_source.is_some() && !self.haptic_reset_sent {
+            // Start from silence: a vibration left over from before this session must not stick.
+            self.haptic_reset_sent = true;
+            sends.push((0, 0.0, 0.0));
+            sends.push((1, 0.0, 0.0));
+        }
         for (hand, event) in latest.iter().enumerate() {
             let Some(e) = event else { continue };
             self.haptic_stops.retain(|(_, h)| usize::from(*h) != hand);
             sends.push((hand as u8, e.frequency_hz, e.amplitude));
-            if e.amplitude > 0.0 && e.duration_s > 0.0 {
-                let due = now.saturating_add((f64::from(e.duration_s.min(30.0)) * 1e9) as u64);
+            if e.amplitude > 0.0 {
+                // A request without a duration is a short pulse, never an open-ended vibration.
+                let secs = if e.duration_s > 0.0 {
+                    e.duration_s.min(30.0)
+                } else {
+                    0.1
+                };
+                let due = now.saturating_add((f64::from(secs) * 1e9) as u64);
                 self.haptic_stops.push((due, hand as u8));
             }
         }
@@ -2020,7 +2034,7 @@ mod tests {
         });
         started_session(&mut s);
         assert!(
-            haptic_messages(&s.tick(100 * MS).to_peer).is_empty(),
+            haptic_messages(&s.tick(110 * MS).to_peer).is_empty(),
             "nothing asked"
         );
         {
@@ -2047,15 +2061,16 @@ mod tests {
         let m = haptic_messages(&s.tick(200 * MS).to_peer);
         assert_eq!(m, [(1, 0.3), (2, 0.6)], "the newest per hand, left first");
         assert!(
-            haptic_messages(&s.tick(500 * MS).to_peer).is_empty(),
+            haptic_messages(&s.tick(250 * MS).to_peer).is_empty(),
             "still vibrating"
         );
-        let m = haptic_messages(&s.tick(701 * MS).to_peer);
         assert_eq!(
-            m,
-            [(2, 0.0)],
-            "a stop for the timed one, none for the open-ended one"
+            haptic_messages(&s.tick(500 * MS).to_peer),
+            [(1, 0.0)],
+            "a request without a duration is a 0.1 s pulse"
         );
+        let m = haptic_messages(&s.tick(701 * MS).to_peer);
+        assert_eq!(m, [(2, 0.0)], "a stop for the timed one");
         assert!(
             haptic_messages(&s.tick(900 * MS).to_peer).is_empty(),
             "stopped once"
