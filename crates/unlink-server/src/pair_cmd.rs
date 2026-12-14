@@ -121,6 +121,7 @@ struct Context {
     video: Option<Source>,
     fps: u32,
     refresh_hz: u32,
+    floor: bool,
     tone: bool,
     audio: Option<crate::audio_capture::Capture>,
     show_tracking: bool,
@@ -145,6 +146,7 @@ impl Source {
         refresh_hz: u32,
         tone: bool,
         audio: Option<crate::control_session::AudioSource>,
+        floor: bool,
     ) -> Media {
         let key = unlink_proto::media::media_key(secret);
         match self {
@@ -155,6 +157,7 @@ impl Source {
                 refresh_hz,
                 haptics: None,
                 audio,
+                floor,
                 tone,
             },
             Source::Silent => Media {
@@ -164,6 +167,7 @@ impl Source {
                 refresh_hz,
                 haptics: None,
                 audio,
+                floor,
                 tone,
             },
             Source::Driver(feed) => Media {
@@ -173,6 +177,7 @@ impl Source {
                 refresh_hz,
                 haptics: Some(crate::control_session::HapticSource(feed.haptic_source())),
                 audio,
+                floor,
                 tone,
             },
             Source::Live(live) => Media {
@@ -182,6 +187,7 @@ impl Source {
                 refresh_hz,
                 haptics: None,
                 audio,
+                floor,
                 tone,
             },
         }
@@ -343,6 +349,7 @@ fn serve_all(mode: Mode, opts: &SessionArgs, out: &mut impl Write) -> Result<u8,
         video,
         fps: opts.fps,
         refresh_hz: opts.refresh_hz,
+        floor: opts.floor,
         audio,
         tone: opts.test_tone,
         show_tracking: opts.show_tracking,
@@ -500,6 +507,7 @@ fn attempt(ctx: &Context, mode: Mode, out: &mut impl Write) -> Result<Attempt, S
                     ctx.audio
                         .as_ref()
                         .map(|c| crate::control_session::AudioSource(c.source())),
+                    ctx.floor,
                 )
             });
             let cancelled = serve_launch(
@@ -603,6 +611,12 @@ fn serve_launch(
                 let _ = writeln!(
                     o,
                     "Head: position {position_mm:?} mm, orientation {orientation_milli:?} (x y z w, thousandths)"
+                );
+            }
+            Notice::FloorUnavailable(why) => {
+                let _ = writeln!(
+                    o,
+                    "Floor: not available ({why}); the fixed floor offset stays."
                 );
             }
             Notice::Floor { y_m, points } => {

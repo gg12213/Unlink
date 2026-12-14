@@ -17,6 +17,10 @@ const NS_PER_MS: u64 = 1_000_000;
 /// Delay between the RUNTIMEIPC confirmation and the still image (the prototype waited 2 s).
 const VIDEO_DELAY_NS: u64 = 2_000_000_000;
 const AUDIO_DELAY_NS: u64 = 1_000_000_000;
+/// The boundary request starts this long after the RUNTIMEIPC confirmation.
+const FLOOR_DELAY_NS: u64 = 1_000_000_000;
+/// The headset has this long to answer the whole boundary exchange.
+const FLOOR_TIMEOUT_NS: u64 = 10_000_000_000;
 const AUDIO_BLOCK_NS: u64 = 10_000_000;
 const TONE_HZ: f32 = 440.0;
 const TONE_AMPLITUDE: f32 = 0.05;
@@ -37,6 +41,7 @@ use unlink_proto::launch::{
 use unlink_proto::media::{self, FrameInfo, Image};
 use unlink_proto::pairing::build_pairing;
 use unlink_proto::ripc::{self, Capabilities, KIND_CONFIRM, KIND_PC_OFFER, StartupReceiver};
+use unlink_proto::ripc_call;
 use unlink_proto::slice::SliceKey;
 use unlink_proto::tracking::{self, Poses, Reassembler};
 use unlink_proto::transport::FrameDecoder;
@@ -152,6 +157,8 @@ pub enum Notice {
         pressed: u32,
         touched: u32,
     },
+    /// The boundary request got no usable answer; the fixed floor offset stays in effect.
+    FloorUnavailable(&'static str),
     /// The head pose, at most once a second: millimetres and orientation in thousandths.
     Head {
         position_mm: [i32; 3],
@@ -222,6 +229,9 @@ pub struct Media {
     pub audio: Option<AudioSource>,
     /// Also play the diagnostic tone.
     pub tone: bool,
+    /// Ask the headset for its play-area boundary and report the floor height (unverified on
+    /// a headset).
+    pub floor: bool,
 }
 
 /// One encoded picture from a live source, with what the source knows about it.
@@ -327,6 +337,11 @@ pub struct ControlSession {
     ripc_started: bool,
     ripc_confirmed: bool,
     ripc_seq: u32,
+    floor_seeds: Option<[u32; 2]>,
+    floor: Option<ripc_call::FloorExchange>,
+    floor_due: Option<u64>,
+    floor_deadline: Option<u64>,
+    messages: ripc_call::MessageReader,
     /// `(round trip, offset)` per accepted Echo reply, newest last; offset is headset clock minus ours.
     clock_samples: Vec<(i64, i64)>,
     pending_echo: Option<(u32, i64)>,
@@ -393,6 +408,11 @@ impl ControlSession {
             ripc_started: false,
             ripc_confirmed: false,
             ripc_seq: 0,
+            floor_seeds: None,
+            floor: None,
+            floor_due: None,
+            floor_deadline: None,
+            messages: ripc_call::MessageReader::new(),
             clock_samples: Vec::new(),
             pending_echo: None,
             media_key: None,
@@ -446,6 +466,14 @@ impl ControlSession {
         s.refresh_hz = media.refresh_hz;
         s.haptic_source = media.haptics;
         s.audio_source = media.audio;
+        if media.floor {
+            let mut seeds = [0u8; 8];
+            getrandom::fill(&mut seeds).expect("system randomness");
+            s.floor_seeds = Some([
+                u32::from_le_bytes(seeds[..4].try_into().expect("4")),
+                u32::from_le_bytes(seeds[4..].try_into().expect("4")),
+            ]);
+        }
         s
     }
 
@@ -522,6 +550,9 @@ impl ControlSession {
                     self.on_tracking_frame(now, &frame, &mut out);
                 }
                 if frame.header.channel == ripc::RUNTIMEIPC {
+                    if let Some(msg) = self.messages.receive(&frame) {
+                        self.on_ripc_message(now, &msg, &mut out);
+                    }
                     if let Some(caps) = self.ripc_receiver.receive(&frame) {
                         self.peer_caps = Some(caps);
                         out.notices
@@ -546,6 +577,7 @@ impl ControlSession {
         self.drive_video(now, &mut out);
         self.drive_audio(now, &mut out);
         self.drive_haptics(now, &mut out);
+        self.drive_floor(now, &mut out);
         out
     }
 
@@ -668,8 +700,77 @@ impl ControlSession {
             self.drive_video(now, &mut out);
             self.drive_audio(now, &mut out);
             self.drive_haptics(now, &mut out);
+            self.drive_floor(now, &mut out);
         }
         out
+    }
+
+    /// Start the boundary request when due, and give up when the headset does not answer.
+    fn drive_floor(&mut self, now: u64, out: &mut Output) {
+        if let (Some(due), Some(seeds), true) = (
+            self.floor_due,
+            self.floor_seeds,
+            self.clock_offset().is_some(),
+        ) && now >= due
+        {
+            self.floor_due = None;
+            let mut x = ripc_call::FloorExchange::new(seeds[0], seeds[1]);
+            match x.begin(&mut self.ripc_seq) {
+                Ok(bytes) => {
+                    out.to_peer.extend(bytes);
+                    self.floor = Some(x);
+                    self.floor_deadline = Some(now.saturating_add(FLOOR_TIMEOUT_NS));
+                }
+                Err(_) => out
+                    .notices
+                    .push(Notice::FloorUnavailable("could not build the request")),
+            }
+        }
+        if self.floor_deadline.is_some_and(|d| now >= d) {
+            self.floor_deadline = None;
+            self.floor = None;
+            out.notices.push(Notice::FloorUnavailable(
+                "the headset did not answer in time",
+            ));
+        }
+    }
+
+    fn on_ripc_message(&mut self, now: u64, msg: &ripc_call::Message, out: &mut Output) {
+        let Some(x) = self.floor.as_mut() else {
+            return;
+        };
+        let stamp = i64::try_from(now)
+            .unwrap_or(0)
+            .saturating_sub(100_000_000_000_000);
+        match x.on_message(msg, stamp, &mut self.ripc_seq) {
+            Ok((bytes, outcome)) => {
+                out.to_peer.extend(bytes);
+                match outcome {
+                    Some(ripc_call::FloorOutcome::Found(b)) => {
+                        self.floor = None;
+                        self.floor_deadline = None;
+                        out.notices.push(Notice::Floor {
+                            y_m: b.floor_y,
+                            points: b.points,
+                        });
+                    }
+                    Some(ripc_call::FloorOutcome::BadReply) => {
+                        self.floor = None;
+                        self.floor_deadline = None;
+                        out.notices.push(Notice::FloorUnavailable(
+                            "the boundary reply was not understood",
+                        ));
+                    }
+                    None => {}
+                }
+            }
+            Err(_) => {
+                self.floor = None;
+                self.floor_deadline = None;
+                out.notices
+                    .push(Notice::FloorUnavailable("could not build the request"));
+            }
+        }
     }
 
     pub fn peer_closed(&mut self, _now: u64) -> Output {
@@ -824,6 +925,7 @@ impl ControlSession {
             .media_key
             .is_some()
             .then(|| now.saturating_add(VIDEO_DELAY_NS));
+        self.floor_due = self.floor_seeds.map(|_| now.saturating_add(FLOOR_DELAY_NS));
         self.send_ripc(KIND_CONFIRM, Capabilities::ids_only(ids), out);
         out.notices
             .push(Notice::RuntimeIpc(RuntimeIpc::ConfirmSent));
@@ -1708,6 +1810,7 @@ mod tests {
             refresh_hz: 72,
             haptics: None,
             audio: None,
+            floor: false,
             tone: false,
         });
         let sent = handshake(&mut s);
@@ -1754,6 +1857,7 @@ mod tests {
             refresh_hz: 72,
             haptics: None,
             audio: None,
+            floor: false,
             tone: false,
         });
         let sent = handshake(&mut s);
@@ -1806,6 +1910,7 @@ mod tests {
             refresh_hz: 72,
             haptics: None,
             audio: None,
+            floor: false,
             tone: false,
         });
         let sent = handshake(&mut s);
@@ -1910,6 +2015,7 @@ mod tests {
             refresh_hz: 72,
             haptics: Some(HapticSource(source)),
             audio: None,
+            floor: false,
             tone: false,
         });
         started_session(&mut s);
@@ -1990,6 +2096,7 @@ mod tests {
             haptics: None,
             audio: Some(AudioSource(source)),
             tone: false,
+            floor: false,
         });
         started_session(&mut s);
         // Nothing is sent while the PC is silent, however long that lasts.
@@ -2080,5 +2187,103 @@ mod tests {
         s.on_bytes(30 * MS, &headset_offer(0));
         assert_eq!(s.next_deadline(), None);
         assert!(s.tick(10_000 * MS).to_peer.is_empty());
+    }
+
+    fn ripc_messages(bytes: &[u8]) -> Vec<unlink_proto::ripc_call::Message> {
+        let mut r = unlink_proto::ripc_call::MessageReader::new();
+        topic_frames(bytes)
+            .iter()
+            .filter(|f| f.header.channel == ripc::RUNTIMEIPC)
+            .filter_map(|f| r.receive(f))
+            .collect()
+    }
+
+    fn headset_reply(
+        seq: u32,
+        handle: u64,
+        kind: u32,
+        counter: u32,
+        method: u32,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let h = ripc_call::call_header(kind, body.len() as u32, handle, counter, method, true);
+        ripc_call::raw_frames(seq, &h, body)
+            .unwrap()
+            .iter()
+            .flat_map(|f| f.encode())
+            .collect()
+    }
+
+    fn floor_media() -> Media {
+        Media {
+            key: media::media_key(&[0u8; 64]),
+            video: Video::None,
+            fps: 30,
+            refresh_hz: 72,
+            haptics: None,
+            audio: None,
+            tone: false,
+            floor: true,
+        }
+    }
+
+    #[test]
+    fn the_boundary_request_follows_the_observed_order_and_reports_the_floor() {
+        let mut s = ControlSession::new(Timeouts::default(), 0).with_media(floor_media());
+        s.floor_seeds = Some([0x1111, 0x2222]);
+        started_session(&mut s);
+        // Nothing before the delay.
+        assert!(ripc_messages(&s.tick(500 * MS).to_peer).is_empty());
+        // Then the bind and the first lookup, without waiting for the headset.
+        let sent = ripc_messages(&s.tick(1100 * MS).to_peer);
+        let kinds: Vec<_> = sent.iter().map(|m| m.view().unwrap().kind).collect();
+        assert_eq!(kinds, [4, 1]);
+        let root = sent[1].view().unwrap().handle;
+        // The root table arrives: the second lookup goes out on the session handle.
+        let out = s.on_bytes(1150 * MS, &headset_reply(0x100, root, 1, 1, 0, &[0; 8]));
+        let sent = ripc_messages(&out.to_peer);
+        assert_eq!(sent.len(), 1);
+        let v = sent[0].view().unwrap();
+        assert_eq!((v.kind, v.counter), (1, 2));
+        let session = v.handle;
+        // The session table: a stamp, then the call.
+        let out = s.on_bytes(1160 * MS, &headset_reply(0x104, session, 1, 2, 0, &[0; 8]));
+        let kinds: Vec<_> = ripc_messages(&out.to_peer)
+            .iter()
+            .map(|m| m.view().unwrap().kind)
+            .collect();
+        assert_eq!(kinds, [0x11, 2]);
+        // The polygon comes back.
+        let mut body = vec![0x05, 0x00, 0x01, 1, 2, 3, 4, 0x86, 0x02, 0x19, 0x00];
+        for i in 0..6 {
+            for v in [i as f32, -0.882f32, 2.0] {
+                body.extend(v.to_le_bytes());
+            }
+        }
+        body.push(1);
+        let out = s.on_bytes(
+            1170 * MS,
+            &headset_reply(0x108, session, 2, 3, ripc_call::METHOD_BOUNDARY, &body),
+        );
+        assert!(out.notices.contains(&Notice::Floor {
+            y_m: -0.882,
+            points: 6
+        }));
+        // Done: later ticks do nothing more.
+        assert!(s.tick(20_000 * MS).notices.is_empty());
+    }
+
+    #[test]
+    fn the_boundary_request_gives_up_quietly_when_the_headset_stays_silent() {
+        let mut s = ControlSession::new(Timeouts::default(), 0).with_media(floor_media());
+        started_session(&mut s);
+        assert!(!ripc_messages(&s.tick(1100 * MS).to_peer).is_empty());
+        let late = s.tick(12_000 * MS);
+        assert!(
+            late.notices
+                .iter()
+                .any(|n| matches!(n, Notice::FloorUnavailable(_)))
+        );
+        assert!(s.tick(30_000 * MS).notices.is_empty());
     }
 }

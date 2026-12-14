@@ -79,6 +79,11 @@ pub struct SessionArgs {
     /// only; not yet tried on a headset.
     #[arg(long, conflicts_with = "test_tone")]
     pub audio: bool,
+    /// Ask the headset where its floor is (its play-area boundary) and give that height to the
+    /// SteamVR driver. Not yet tried on a headset; if the headset does not answer, the fixed
+    /// floor offset stays.
+    #[arg(long, requires = "driver_link")]
+    pub floor: bool,
     /// After launch, play a quiet 440 Hz test tone on the headset. Diagnostic.
     #[arg(long)]
     pub test_tone: bool,

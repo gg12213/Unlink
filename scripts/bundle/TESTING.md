@@ -27,7 +27,7 @@ This is an early build: it has been run on one Quest 3 with an NVIDIA GPU, nothi
    If asked, compare the code and type `y` and Enter on the PC.
 3. Start SteamVR (or it starts by itself). The SteamVR scene appears on the headset.
 
-Add `--audio` to also play the PC's sound on the headset (untested; tell us if it crackles, lags or is silent).
+Add `--floor` (with `--driver-link`) to ask the headset for its floor height; the console prints a `Floor:` line with the result or says it is not available (untested). Add `--audio` to also play the PC's sound on the headset (untested; tell us if it crackles, lags or is silent).
 
 Right Meta button: performance panel. Left three-lines button: SteamVR menu.
 

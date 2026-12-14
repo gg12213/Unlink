@@ -147,21 +147,44 @@ impl std::fmt::Debug for Reply {
     }
 }
 
+/// The fields of a 32-byte raw header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeaderView {
+    pub kind: u32,
+    pub handle: u64,
+    pub counter: u32,
+    pub method: u32,
+    /// The headset sets byte 27 on its answers.
+    pub is_reply: bool,
+}
+
 impl Message {
-    /// This message as the answer to a call, if its header says so.
-    pub fn as_reply(&self) -> Option<Reply> {
+    /// The raw header's fields, if it is a 32-byte header whose size field matches the body.
+    pub fn view(&self) -> Option<HeaderView> {
         let h = &self.header;
         if h.len() != CALL_HEADER || h[0] != CALL_LENGTH_BYTE || h[17] != 0 {
             return None;
         }
         let u32_at = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().expect("4 bytes"));
-        if u32_at(1) != KIND_CALL || h[27] != 1 || u32_at(5) as usize != self.body.len() {
+        if u32_at(5) as usize != self.body.len() {
             return None;
         }
-        Some(Reply {
+        Some(HeaderView {
+            kind: u32_at(1),
             handle: u64::from_le_bytes(h[9..17].try_into().expect("8 bytes")),
             counter: u32_at(18),
             method: u32_at(22),
+            is_reply: h[27] == 1,
+        })
+    }
+
+    /// This message as the answer to a call, if its header says so.
+    pub fn as_reply(&self) -> Option<Reply> {
+        let v = self.view()?;
+        (v.kind == KIND_CALL && v.is_reply).then(|| Reply {
+            handle: v.handle,
+            counter: v.counter,
+            method: v.method,
             body: self.body.clone(),
         })
     }
@@ -338,5 +361,359 @@ mod tests {
         assert!(raw_frames(0, &[0; 6], &[1]).is_err());
         assert!(raw_frames(0, &[0; 8], &[]).is_err());
         assert!(raw_frames(u32::MAX - 2, &[0; 8], &[1]).is_err());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The start burst and the boundary request (note 12, fifth pass).
+// ---------------------------------------------------------------------------------------------
+
+const KIND_LOOKUP: u32 = 1;
+const KIND_BIND: u32 = 4;
+const KIND_STAMP: u32 = 0x11;
+/// The method that returns the play-area boundary.
+pub const METHOD_BOUNDARY: u32 = 0xbe3b_d83e;
+/// The stamp header's field at offset 22, constant within a session (meaning unknown).
+const STAMP_FIELD: u32 = 0x0005_03a8;
+/// The high half of the handles: the pattern of the newest plugin build seen.
+const HANDLE_N: u32 = 8;
+
+fn record(out: &mut Vec<u8>, tag: [u8; 4], value: &[u8]) {
+    out.extend((value.len() as u32).to_le_bytes());
+    out.extend(tag);
+    out.extend(value);
+}
+
+fn string(s: &str) -> Vec<u8> {
+    let mut v = (s.len() as u32).to_le_bytes().to_vec();
+    v.extend(s.as_bytes());
+    v
+}
+
+/// Body of the bind message: the two service names, then the terminator (95 bytes).
+pub fn bind_body() -> Vec<u8> {
+    let mut b = Vec::new();
+    record(
+        &mut b,
+        [0x28, 0x9f, 0x04, 0xc1],
+        &string("com.oculus.systemdriver"),
+    );
+    record(
+        &mut b,
+        [0x00, 0xde, 0xfe, 0x74],
+        &string("com.oculus.vrruntimeservice.VrRuntimeService"),
+    );
+    b.extend([0, 0, 0, 0]);
+    b
+}
+
+/// Body of both lookups (244 bytes). Records 5 to 11 are opaque constants sent as observed.
+pub fn lookup_body() -> Vec<u8> {
+    let u32s = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let mut b = Vec::new();
+    record(
+        &mut b,
+        [0x28, 0x9f, 0x04, 0xc1],
+        &string("com.oculus.systemdriver"),
+    );
+    record(
+        &mut b,
+        [0xfb, 0x18, 0x63, 0x6a],
+        &string("com.oculus.vrruntimeservice"),
+    );
+    record(
+        &mut b,
+        [0xf3, 0x44, 0x77, 0x98],
+        &string("RuntimeServiceServer"),
+    );
+    record(&mut b, [0xe9, 0xfe, 0xcb, 0x69], &string("link"));
+    record(&mut b, [0xed, 0x62, 0x71, 0x7f], &u32s(&[15]));
+    record(&mut b, [0xdb, 0x63, 0x69, 0x31], &u32s(&[0]));
+    record(&mut b, [0x1b, 0x12, 0x40, 0x72], &[0]);
+    record(&mut b, [0x02, 0xbc, 0x41, 0xe7], &u32s(&[5]));
+    record(&mut b, [0xac, 0x0f, 0x0a, 0x47], &u32s(&[0]));
+    record(&mut b, [0xd0, 0xfd, 0xb0, 0xe5], &u32s(&[0x10, 5, 0, 1, 1]));
+    let mut last = u32s(&[0x15]);
+    last.extend([
+        0x01, 0x03, 0xd7, 0xad, 0x93, 0xec, 0x19, 0xad, 0xb5, 0x02, 0x00, 0x01,
+    ]);
+    last.extend(u32s(&[8, 0]));
+    last.push(0);
+    record(&mut b, [0x20, 0xf4, 0x67, 0x8a], &last);
+    b.extend([0, 0, 0, 0]);
+    b
+}
+
+/// Body of a kind-17 stamp: constant bytes and a nanosecond clock value (15 bytes).
+pub fn stamp_body(timestamp_ns: i64) -> Vec<u8> {
+    let mut b = vec![0x24, 0x00, 0x4e, 0xc1, 0x3f, 0xbd, 0x10];
+    b.extend(timestamp_ns.to_le_bytes());
+    b
+}
+
+/// How the exchange ended.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FloorOutcome {
+    Found(crate::boundary::Boundary),
+    /// The boundary reply did not parse.
+    BadReply,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Idle,
+    AwaitRoot,
+    AwaitSession,
+    AwaitBoundary,
+    Done,
+}
+
+/// Sans-IO exchange that asks the headset for its play-area boundary: bind and lookup #1, then
+/// lookup #2 once the root table arrives, then a stamp and the boundary call once the session
+/// table arrives. Handles are made from the two random words given at construction.
+#[derive(Debug)]
+pub struct FloorExchange {
+    bind: u64,
+    root: u64,
+    session: u64,
+    counter: u32,
+    step: Step,
+}
+
+impl FloorExchange {
+    /// `bind_low` and `session_low` should be random per session.
+    pub fn new(bind_low: u32, session_low: u32) -> Self {
+        let handle = |low: u32, high: u32| u64::from(low) | (u64::from(high) << 32);
+        Self {
+            bind: handle(bind_low, HANDLE_N - 1),
+            root: handle(0xf000_0000 | HANDLE_N, HANDLE_N),
+            session: handle(session_low, HANDLE_N),
+            counter: 1,
+            step: Step::Idle,
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.step == Step::Done
+    }
+
+    pub fn is_started(&self) -> bool {
+        self.step != Step::Idle
+    }
+
+    fn emit(
+        out: &mut Vec<u8>,
+        seq: &mut u32,
+        header: &[u8],
+        body: &[u8],
+    ) -> Result<(), ProtoError> {
+        for f in raw_frames(*seq, header, body)? {
+            out.extend(f.encode());
+        }
+        *seq += 4;
+        Ok(())
+    }
+
+    /// The bind and the first lookup, to send when the exchange starts.
+    pub fn begin(&mut self, seq: &mut u32) -> Result<Vec<u8>, ProtoError> {
+        let mut out = Vec::new();
+        let b = bind_body();
+        let h = call_header(KIND_BIND, b.len() as u32, self.bind, 0, 0, false);
+        Self::emit(&mut out, seq, &h, &b)?;
+        let l = lookup_body();
+        let h = call_header(
+            KIND_LOOKUP,
+            l.len() as u32,
+            self.root,
+            self.counter,
+            0,
+            false,
+        );
+        Self::emit(&mut out, seq, &h, &l)?;
+        self.step = Step::AwaitRoot;
+        Ok(out)
+    }
+
+    /// Feed a message from the headset. Returns bytes to send and, at the end, the outcome.
+    pub fn on_message(
+        &mut self,
+        msg: &Message,
+        stamp_ns: i64,
+        seq: &mut u32,
+    ) -> Result<(Vec<u8>, Option<FloorOutcome>), ProtoError> {
+        let mut out = Vec::new();
+        let Some(v) = msg.view().filter(|v| v.is_reply) else {
+            return Ok((out, None));
+        };
+        match self.step {
+            Step::AwaitRoot if v.kind == KIND_LOOKUP && v.handle == self.root => {
+                let l = lookup_body();
+                let h = call_header(
+                    KIND_LOOKUP,
+                    l.len() as u32,
+                    self.session,
+                    self.counter + 1,
+                    0,
+                    false,
+                );
+                Self::emit(&mut out, seq, &h, &l)?;
+                self.step = Step::AwaitSession;
+            }
+            Step::AwaitSession
+                if v.kind == KIND_LOOKUP
+                    && v.handle == self.session
+                    && v.counter == self.counter + 1 =>
+            {
+                let s = stamp_body(stamp_ns);
+                let h = call_header(
+                    KIND_STAMP,
+                    s.len() as u32,
+                    self.session,
+                    0,
+                    STAMP_FIELD,
+                    false,
+                );
+                Self::emit(&mut out, seq, &h, &s)?;
+                let call = no_argument_body(METHOD_BOUNDARY);
+                let h = call_header(
+                    KIND_CALL,
+                    call.len() as u32,
+                    self.session,
+                    self.counter + 2,
+                    METHOD_BOUNDARY,
+                    false,
+                );
+                Self::emit(&mut out, seq, &h, &call)?;
+                self.step = Step::AwaitBoundary;
+            }
+            Step::AwaitBoundary
+                if v.kind == KIND_CALL
+                    && v.handle == self.session
+                    && v.counter == self.counter + 2
+                    && v.method == METHOD_BOUNDARY =>
+            {
+                self.step = Step::Done;
+                let outcome = match crate::boundary::parse_boundary(&msg.body) {
+                    Ok(b) => FloorOutcome::Found(b),
+                    Err(_) => FloorOutcome::BadReply,
+                };
+                return Ok((out, Some(outcome)));
+            }
+            _ => {}
+        }
+        Ok((out, None))
+    }
+}
+
+#[cfg(test)]
+mod burst_tests {
+    use super::*;
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    const LOOKUP_HEX: &str = "1b000000289f04c117000000636f6d2e6f63756c75732e73797374656d647269766572\
+1f000000fb18636a1b000000636f6d2e6f63756c75732e767272756e74696d6573657276696365\
+18000000f3447798140000005 2756e74696d6553657276696365536572766572\
+08000000e9fecb69040000006c696e6b\
+04000000ed62717f0f000000\
+04000000db63693100000000\
+010000001b12407200\
+04000000 02bc41e705000000\
+04000000ac0f0a4700000000\
+14000000d0fdb0e51000000005000000000000000100000001000000\
+19000000 20f4678a150000000103d7ad93ec19adb5020001080000000000000000\
+00000000";
+
+    #[test]
+    fn bodies_match_the_documented_bytes() {
+        assert_eq!(bind_body().len(), 95);
+        assert_eq!(lookup_body().len(), 244);
+        assert_eq!(
+            hex(&lookup_body()),
+            LOOKUP_HEX.replace([' ', '\n', '\\'], "")
+        );
+        assert_eq!(
+            hex(&stamp_body(-1_000_000_000)),
+            "24004ec13fbd10003665c4ffffffff"
+        );
+    }
+
+    #[test]
+    fn the_bind_matches_the_worked_example() {
+        let mut x = FloorExchange::new(0x1122_3344, 0x5a6b_7c8d);
+        // The documented example uses bind low 0x11223344 with high 8; ours is N-1 = 7.
+        let mut seq = 8;
+        let wire = x.begin(&mut seq).unwrap();
+        assert_eq!(seq, 16);
+        let h = hex(&wire);
+        // Frame B and C of the bind, then lookup #1's header with the root handle.
+        assert!(
+            h.contains(
+                "101f050009000000000000000100000020000000 5f000000"
+                    .replace(' ', "")
+                    .as_str()
+            )
+        );
+        assert!(h.contains(&format!("3e04000000{}", "5f000000")));
+        assert!(
+            h.contains(
+                "3e01000000f4000000080000f008000000 00 01000000 00000000 000000000000"
+                    .replace(' ', "")
+                    .as_str()
+            )
+        );
+    }
+
+    fn reply(
+        handle: u64,
+        kind: u32,
+        counter: u32,
+        method: u32,
+        body: &[u8],
+        seq: u32,
+    ) -> Vec<Frame> {
+        let mut h = call_header(kind, body.len() as u32, handle, counter, method, true);
+        h[27] = 1;
+        raw_frames(seq, &h, body).unwrap().to_vec()
+    }
+
+    #[test]
+    fn the_exchange_follows_the_observed_order_and_returns_the_floor() {
+        let mut x = FloorExchange::new(1, 0x5a6b_7c8d);
+        let mut seq = 8;
+        x.begin(&mut seq).unwrap();
+        let session = 0x5a6b_7c8d | (8u64 << 32);
+        let root = 0xf000_0008u64 | (8u64 << 32);
+        let mut rd = MessageReader::new();
+        let mut feed = |frames: Vec<Frame>| -> Message {
+            frames.iter().filter_map(|f| rd.receive(f)).last().unwrap()
+        };
+        // An unrelated reply does nothing.
+        let other = feed(reply(session, 1, 9, 0, &[1, 2, 3, 4], 0x20));
+        assert!(x.on_message(&other, 0, &mut seq).unwrap().0.is_empty());
+        // The root table arrives: lookup #2 goes out.
+        let m = feed(reply(root, 1, 1, 0, &[0; 8], 0x24));
+        let (out, done) = x.on_message(&m, 0, &mut seq).unwrap();
+        assert!(!out.is_empty() && done.is_none());
+        assert_eq!(seq, 20);
+        // The session table: a stamp and the call.
+        let m = feed(reply(session, 1, 2, 0, &[0; 8], 0x28));
+        let (out, done) = x.on_message(&m, -5, &mut seq).unwrap();
+        assert!(!out.is_empty() && done.is_none());
+        assert_eq!(seq, 28);
+        // The boundary answer.
+        let mut body = vec![0x05, 0x00, 0x01, 1, 2, 3, 4, 0x86, 0x02, 0x19, 0x00];
+        for i in 0..5 {
+            for v in [i as f32, -0.9f32, 1.0] {
+                body.extend(v.to_le_bytes());
+            }
+        }
+        body.push(1);
+        let m = feed(reply(session, 2, 3, METHOD_BOUNDARY, &body, 0x30));
+        let (_, done) = x.on_message(&m, 0, &mut seq).unwrap();
+        assert!(matches!(done, Some(FloorOutcome::Found(b)) if b.floor_y == -0.9 && b.points == 5));
+        assert!(x.is_done());
     }
 }
