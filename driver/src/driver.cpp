@@ -470,6 +470,9 @@ private:
     dev::Motion head_motion_, left_motion_, right_motion_;
 
     void pose_loop() {
+        // Sleep(2) can last 15 ms when nothing raised the timer resolution, which would delay every
+        // pose by that much; a high-resolution timer waits about a millisecond.
+        HANDLE tick = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         uint32_t last_sequence = 0;
         bool have = false, lost = true;
         while (running_.load()) {
@@ -527,8 +530,12 @@ private:
                 history_.clear();
                 log("Unlink tracking lost.");
             }
-            Sleep(2);
+            LARGE_INTEGER due;
+            due.QuadPart = -10000;  // 1 ms
+            if (tick && SetWaitableTimer(tick, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(tick, 5);
+            else Sleep(1);
         }
+        if (tick) CloseHandle(tick);
     }
 
     // Once a second: rates from counter differences, for the performance panel.

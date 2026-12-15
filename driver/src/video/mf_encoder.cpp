@@ -69,6 +69,7 @@ public:
         codec_.Reset();
         transform_.Reset();
         for (auto& t : nv12_) t.Reset();
+        if (timer_) CloseHandle(timer_);
         if (started_) MFShutdown();
         if (com_) CoUninitialize();
     }
@@ -463,6 +464,20 @@ private:
         }
     }
 
+    // Sleep(1) lasts up to 15.6 ms unless the process raised the timer resolution, and the encoder
+    // answers within a few milliseconds: polling with it turned every encode into a multiple of
+    // 15 ms (a constant 13 ms in the performance panel). A high-resolution timer waits ~0.2 ms.
+    void short_sleep() {
+        if (!timer_) timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        LARGE_INTEGER due;
+        due.QuadPart = -2000;  // 200 microseconds, in 100 ns units (negative = relative)
+        if (timer_ && SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(timer_, 5);
+            return;
+        }
+        SwitchToThread();
+    }
+
     template <class Pred>
     bool wait_for(Pred pred, int ms, std::string& error) {
         const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
@@ -471,7 +486,7 @@ private:
             if (!error.empty()) return false;
             if (pred()) return true;
             if (std::chrono::steady_clock::now() >= end) return false;
-            Sleep(1);
+            short_sleep();
         }
     }
 
@@ -497,6 +512,7 @@ private:
     std::vector<uint8_t> header_;
     uint32_t current_qp_ = 0;
     std::deque<EncodedFrame> pending_;
+    HANDLE timer_ = nullptr;
 };
 
 }  // namespace

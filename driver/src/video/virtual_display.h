@@ -12,6 +12,7 @@
 #include <wrl/client.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -88,6 +89,7 @@ private:
     std::unordered_map<uint64_t, Com<ID3D11Texture2D>> shared_;
     Slot slots_[3];
     std::mutex mutex_;  // guards slots_ and shared_
+    std::condition_variable work_ready_;  // a slot became Pending
     std::thread worker_;
     std::atomic<bool> stop_{false};
 

@@ -1,5 +1,6 @@
 #include "video/virtual_display.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 
@@ -127,6 +128,7 @@ void VirtualDisplay::Present(const vr::PresentInfo_t* info, uint32_t info_size) 
     slot->order = ++order_;
     slot->state = State::Pending;
     ++copied_;
+    work_ready_.notify_one();
 }
 
 // Diagnostic, every few seconds: how flat is the picture SteamVR hands over? A blank backbuffer
@@ -209,7 +211,15 @@ void VirtualDisplay::worker() {
     while (!stop_.load()) {
         Slot* slot = nullptr;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            // Woken by Present() the moment a picture is ready (a 1 ms Sleep polled at 15 ms
+            // granularity); the timeout only covers shutdown.
+            std::unique_lock<std::mutex> lock(mutex_);
+            auto pending = [&] {
+                for (auto& candidate : slots_)
+                    if (candidate.state == State::Pending) return true;
+                return false;
+            };
+            work_ready_.wait_for(lock, std::chrono::milliseconds(20), [&] { return stop_.load() || pending(); });
             for (auto& candidate : slots_)
                 if (candidate.state == State::Pending && (!slot || candidate.order > slot->order))
                     slot = &candidate;
@@ -223,10 +233,7 @@ void VirtualDisplay::worker() {
                     }
             }
         }
-        if (!slot) {
-            Sleep(1);
-            continue;
-        }
+        if (!slot) continue;
         if (link_.take_keyframe_request()) need_keyframe_ = true;
         if (now_ns() - last_probe_ns_ > 5000000000ULL) {
             last_probe_ns_ = now_ns();
