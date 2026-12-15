@@ -571,12 +571,24 @@ fn serve_launch(
         f.set_waker(tx.clone());
     }
     let out = std::cell::RefCell::new(out);
+    let stalls = std::cell::Cell::new(0u32);
     let mut on_notice = |n: &Notice| {
-        if let Some(f) = feed {
-            f.on_notice(n);
-        }
+        let latency_line = feed.and_then(|f| f.on_notice(n));
         let mut o = out.borrow_mut();
+        if let Some(line) = latency_line {
+            let _ = writeln!(o, "Latency: {line}");
+        }
         match n {
+            Notice::WriteStalled { ms } => {
+                stalls.set(stalls.get() + 1);
+                if stalls.get().is_power_of_two() {
+                    let _ = writeln!(
+                        o,
+                        "Network: sending to the headset blocked for {ms} ms ({} times so far); old pictures were dropped to catch up. The Wi-Fi link is slower than the stream.",
+                        stalls.get()
+                    );
+                }
+            }
             Notice::Tracking(_) | Notice::PictureSent(_) => {}
             Notice::Reached(s) => {
                 let _ = writeln!(o, "Launch: {}.", s.describe());
@@ -625,7 +637,7 @@ fn serve_launch(
             Notice::FloorBadReply(shape) => {
                 let _ = writeln!(
                     o,
-                    "Floor: the headset answered, but the answer was not understood: {shape}. The fixed floor offset stays."
+                    "Floor: the headset answered, but not with a boundary: {shape}. (A very short answer may mean no boundary is set up on the headset.) The fixed floor offset stays."
                 );
             }
             Notice::Floor { y_m, points } => {

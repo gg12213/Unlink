@@ -146,6 +146,11 @@ pub enum Notice {
     /// A picture with timing was written to the headset's socket (only for pictures whose
     /// source measured them). The receiver reads the clock: this layer has none to offer.
     PictureSent(PictureTiming),
+    /// Writing to the headset's socket blocked for `ms`: the network is slower than the stream.
+    /// Raised by the socket layer, never by the session itself.
+    WriteStalled {
+        ms: u32,
+    },
     /// A fresh tracking snapshot for the driver (at most every 4 ms).
     Tracking(Box<unlink_proto::driver_link::Tracking>),
     /// The headset reported the height of the floor in its tracking space (metres), and how

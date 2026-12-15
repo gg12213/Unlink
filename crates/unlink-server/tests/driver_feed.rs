@@ -276,3 +276,33 @@ fn a_queued_picture_wakes_the_session_loop_and_is_timed_end_to_end() {
     feed.on_notice(&Notice::PictureSent(t));
     driver.recv_until(|m| matches!(m, Message::Latency(l) if l.encode_p50_us == 3_000));
 }
+
+#[test]
+fn a_stalled_socket_drops_waiting_pictures_and_asks_for_a_fresh_keyframe() {
+    let d = dir("stall");
+    let feed = DriverFeed::start(&d).unwrap();
+    let mut driver = Driver::connect(&d);
+    driver.recv_until(|m| matches!(m, Message::Welcome { .. }));
+    driver.recv_until(|m| *m == Message::Status(LinkState::Idle));
+    feed.on_notice(&Notice::Reached(Stage::Established));
+    driver.recv_until(|m| *m == Message::Status(LinkState::Starting));
+    driver.recv_until(|m| *m == Message::KeyframeRequest);
+    let mut source = feed.source();
+    let key = |id| Frame {
+        frame_id: id,
+        keyframe: true,
+        render_pose: None,
+        timing: None,
+        data: access_unit(),
+    };
+    driver.send(Message::Frame(key(1)));
+    eventually(|| feed.latency_summary().or(Some(Default::default())));
+    std::thread::sleep(Duration::from_millis(200));
+    // A picture is waiting, then the network stalls: the stale picture goes, a keyframe is asked for.
+    feed.on_notice(&Notice::WriteStalled { ms: 80 });
+    driver.recv_until(|m| *m == Message::KeyframeRequest);
+    assert!(
+        source().is_none(),
+        "pictures that waited behind the stall are dropped"
+    );
+}

@@ -251,7 +251,8 @@ impl DriverFeed {
         }
     }
 
-    fn record_latency(&self, t: &PictureTiming) {
+    fn record_latency(&self, t: &PictureTiming) -> Option<String> {
+        let mut line = None;
         let now = Instant::now();
         let mut stats = lock(&self.latency);
         stats.tracker.record(t, now);
@@ -263,10 +264,9 @@ impl DriverFeed {
         }
         if now.duration_since(stats.last_console) >= CONSOLE_EVERY {
             stats.last_console = now;
-            if let Some(s) = stats.tracker.summary() {
-                tracing::info!("{}", s.describe());
-            }
+            line = stats.tracker.summary().map(|s| s.describe());
         }
+        line
     }
 
     /// The current latency percentiles, if any picture has been timed.
@@ -274,8 +274,9 @@ impl DriverFeed {
         lock(&self.latency).tracker.summary()
     }
 
-    /// Forward what the driver needs from a session notice.
-    pub fn on_notice(&self, n: &Notice) {
+    /// Forward what the driver needs from a session notice. Returns a latency line for the
+    /// console now and then.
+    pub fn on_notice(&self, n: &Notice) -> Option<String> {
         match n {
             Notice::Tracking(t) => {
                 self.link.send(Message::Tracking((**t).clone()));
@@ -292,7 +293,14 @@ impl DriverFeed {
                 self.link.send(Message::Floor { y_m: *y_m });
             }
             Notice::StillImageSent => self.set_state(LinkState::Streaming),
-            Notice::PictureSent(t) => self.record_latency(t),
+            Notice::PictureSent(t) => return self.record_latency(t),
+            Notice::WriteStalled { .. } => {
+                // Pictures that waited behind a full socket are stale, and dropping one breaks the
+                // prediction chain: start again from a fresh keyframe.
+                lock(&self.queue).clear();
+                self.need_key.store(true, Ordering::Relaxed);
+                self.link.send(Message::KeyframeRequest);
+            }
             Notice::FrameTooLarge { .. } => {
                 // A skipped picture breaks the prediction chain: wait for a fresh keyframe.
                 lock(&self.queue).clear();
@@ -302,6 +310,7 @@ impl DriverFeed {
             Notice::Failed(_) => self.set_state(LinkState::Disconnected),
             _ => {}
         }
+        None
     }
 }
 
