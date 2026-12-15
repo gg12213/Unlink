@@ -31,6 +31,24 @@ fn invalid(detail: impl Into<String>) -> ProtoError {
     }
 }
 
+/// A description of a reply body that did not parse, for the console: sizes, the 11-byte header
+/// (a type tag, not user data) and how the body divides into points. Never the points themselves.
+pub fn describe(body: &[u8]) -> String {
+    let header: String = body
+        .iter()
+        .take(HEADER)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let rest = body.len().saturating_sub(HEADER);
+    format!(
+        "{} bytes, header {header}, {} bytes after it ({} points of 12 with {} left over)",
+        body.len(),
+        rest,
+        rest / 12,
+        rest % 12
+    )
+}
+
 pub fn parse_boundary(body: &[u8]) -> Result<Boundary, ProtoError> {
     if body.len() < HEADER + 3 * 12 + 1 {
         return Err(invalid(format!("{} bytes is too short", body.len())));
@@ -126,5 +144,23 @@ mod tests {
             parse_boundary(&body(-0.6, 5000)).is_err(),
             "too many points"
         );
+    }
+}
+
+#[cfg(test)]
+mod describe_tests {
+    use super::*;
+
+    #[test]
+    fn the_description_has_sizes_and_the_header_but_no_points() {
+        let mut b = vec![
+            0x05, 0x00, 0x01, 0xaa, 0xbb, 0xcc, 0xdd, 0x01, 0x02, 0x19, 0x00,
+        ];
+        b.extend([0x11; 26]);
+        let d = describe(&b);
+        assert!(d.contains("37 bytes") && d.contains("0500 01".replace(' ', "").as_str()));
+        assert!(d.contains("2 points of 12 with 2 left over"), "{d}");
+        assert!(!d.contains("1111"), "point bytes never appear: {d}");
+        assert!(describe(&[]).contains("0 bytes"));
     }
 }

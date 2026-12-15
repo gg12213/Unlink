@@ -168,6 +168,9 @@ pub enum Notice {
     },
     /// The boundary request got no usable answer; the fixed floor offset stays in effect.
     FloorUnavailable(&'static str),
+    /// The headset answered the boundary request but the answer did not parse; carries a
+    /// description of its shape (sizes and the type tag, never the outline).
+    FloorBadReply(String),
     /// The head pose, at most once a second: millimetres and orientation in thousandths.
     Head {
         position_mm: [i32; 3],
@@ -781,12 +784,10 @@ impl ControlSession {
                             points: b.points,
                         });
                     }
-                    Some(ripc_call::FloorOutcome::BadReply) => {
+                    Some(ripc_call::FloorOutcome::BadReply(shape)) => {
                         self.floor = None;
                         self.floor_deadline = None;
-                        out.notices.push(Notice::FloorUnavailable(
-                            "the boundary reply was not understood",
-                        ));
+                        out.notices.push(Notice::FloorBadReply(shape));
                     }
                     None => {}
                 }

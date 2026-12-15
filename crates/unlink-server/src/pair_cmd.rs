@@ -622,6 +622,12 @@ fn serve_launch(
                     "Floor: not available ({why}); the fixed floor offset stays."
                 );
             }
+            Notice::FloorBadReply(shape) => {
+                let _ = writeln!(
+                    o,
+                    "Floor: the headset answered, but the answer was not understood: {shape}. The fixed floor offset stays."
+                );
+            }
             Notice::Floor { y_m, points } => {
                 let _ = writeln!(
                     o,

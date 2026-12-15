@@ -452,11 +452,11 @@ pub fn stamp_body(timestamp_ns: i64) -> Vec<u8> {
 }
 
 /// How the exchange ended.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FloorOutcome {
     Found(crate::boundary::Boundary),
-    /// The boundary reply did not parse.
-    BadReply,
+    /// The boundary reply did not parse; the text says what it looked like (no point data).
+    BadReply(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -595,7 +595,10 @@ impl FloorExchange {
                 self.step = Step::Done;
                 let outcome = match crate::boundary::parse_boundary(&msg.body) {
                     Ok(b) => FloorOutcome::Found(b),
-                    Err(_) => FloorOutcome::BadReply,
+                    Err(e) => FloorOutcome::BadReply(format!(
+                        "{}; {e}",
+                        crate::boundary::describe(&msg.body)
+                    )),
                 };
                 return Ok((out, Some(outcome)));
             }
