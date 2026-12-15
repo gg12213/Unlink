@@ -567,6 +567,9 @@ fn serve_launch(
 ) -> bool {
     use crate::control_session::{Failure, Notice, Stage, Timeouts};
     use crate::launch_io::{LaunchOutcome, run_launch};
+    if let Some(f) = feed {
+        f.set_waker(tx.clone());
+    }
     let out = std::cell::RefCell::new(out);
     let mut on_notice = |n: &Notice| {
         if let Some(f) = feed {
@@ -574,7 +577,7 @@ fn serve_launch(
         }
         let mut o = out.borrow_mut();
         match n {
-            Notice::Tracking(_) => {}
+            Notice::Tracking(_) | Notice::PictureSent(_) => {}
             Notice::Reached(s) => {
                 let _ = writeln!(o, "Launch: {}.", s.describe());
             }

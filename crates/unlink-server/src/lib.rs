@@ -15,6 +15,7 @@ pub mod driver_feed;
 pub mod driver_link_io;
 pub mod encoder;
 pub mod identity;
+pub mod latency;
 pub mod launch_io;
 pub mod listener;
 pub mod mdns_io;

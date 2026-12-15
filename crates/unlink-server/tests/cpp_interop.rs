@@ -55,6 +55,7 @@ fn the_cpp_client_speaks_the_same_protocol() {
                 position: [0.0, 1.0, 0.0],
                 time_ns: 5,
             }),
+            timing: None,
             data: vec![1, 2, 3],
         })
     );

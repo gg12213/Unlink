@@ -24,6 +24,13 @@ int main(int argc, char** argv) {
     s.encode_ms = 4.2f;
     s.pose_age_ms = 3.1f;
     s.dropped = 12;
+    s.latency_samples = 480;
+    s.latency_total_p50_ms = 14.2f;
+    s.latency_total_p95_ms = 21.8f;
+    s.latency_encode_p50_ms = 4.0f;
+    s.latency_encode_p95_ms = 6.1f;
+    s.latency_server_p50_ms = 0.9f;
+    s.latency_server_p95_ms = 2.5f;
     std::snprintf(s.encoder, sizeof(s.encoder), "%s", "Sample hardware HEVC encoder");
     for (int i = 0; i < stats::kHistory; ++i) {
         s.mbps_history[i] = 90.f + 12.f * std::sin(i * 0.3f);

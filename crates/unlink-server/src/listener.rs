@@ -29,6 +29,9 @@ pub enum NetEvent {
     Closed(u64),
     UserConfirmed,
     UserRejected,
+    /// A picture is waiting: tick the session now instead of waiting for a timer. Carries
+    /// nothing, so a late one is harmless.
+    Wake,
     Cancel,
 }
 
@@ -213,6 +216,7 @@ pub fn run_pairing_held<E: InviteOkEncoder>(
                     for_driver = true;
                 }
             }
+            Some(NetEvent::Wake) => {} // pictures are for the launch loop
             Some(NetEvent::UserRejected) => {
                 if let Some(a) = &mut active {
                     out = a.driver.user_rejected(t);

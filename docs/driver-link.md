@@ -62,7 +62,7 @@ metres, headset tracking space), `time_ns` (i64, headset clock). A **head entry*
 |---|---|---|
 | `0x0001` | `Hello` | `"ULNK"`, version u16 (=1), reserved u16, token 16 bytes, driver pid u32 |
 | `0x0010` | `StreamConfig` | width u32, height u32, fps×1000 u32, bitrate kb/s u32, codec u16 (=1 HEVC), reserved u16 |
-| `0x0011` | `Frame` | frame id u64, flags u32 (bit 0: keyframe), head entry (render pose), data length u32, data |
+| `0x0011` | `Frame` | frame id u64, flags u32 (bit 0: keyframe, bit 1: timing present), head entry (render pose), timing (only with bit 1: copy, wait, encode, age; four u32 microseconds), data length u32, data |
 | `0x0012` | `Haptic` | device u8 (0 left, 1 right), 3 zero bytes, duration s f32, frequency Hz f32, amplitude f32 (0..1) |
 | `0x0030` | `Bye` | empty |
 
@@ -83,6 +83,7 @@ from `Status`.
 
 | type | name | body |
 |---|---|---|
+| `0x0024` | `Latency` | picture latency over the server's recent pictures, seven u32 (microseconds): samples, total p50, total p95, encode p50, encode p95, server p50, server p95 |
 | `0x0002` | `Welcome` | version u16, reserved u16, session id u64 (random per server run) |
 | `0x0003` | `Reject` | reason u16 (1 bad token, 2 bad version, 3 busy), reserved u16 |
 | `0x0020` | `Tracking` | see below |
@@ -139,3 +140,9 @@ KeyframeRequest
 Frame      id 1, keyframe, no render pose, data aa bb
 3e000000110000000100000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000002000000aabb
 ```
+
+## Latency measurement
+
+The driver and the server do not share a clock, so only durations cross the link. Each `Frame` may carry four: `copy` (Present() entered to the copy into the driver's texture finished), `wait` (until the encoder started), `encode`, and `age` (Present() entered to just before the send). The server adds its own part (time in the queue, then sealing and writing to the headset socket, read when the write returns) and keeps the last 512 pictures. Percentiles go to the console every ten seconds (`info` level) and, once a second, to the driver as `Latency` for the performance panel. `total` is `age` plus the server part; the loopback hop between the two processes is not measured. It ends when the bytes are handed to the operating system, not when the headset shows the picture: headset decode and display time need the headset's own timestamps and are not measured.
+
+The head pose echoed with a picture is looked up as of the moment Present() was entered (minus the `render_pose_age_ms` setting), so time spent copying does not move it. SteamVR's virtual display does not say which pose a frame was rendered with; exact matching needs direct mode, where each submitted layer carries its pose. That is not built.

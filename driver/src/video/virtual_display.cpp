@@ -5,7 +5,7 @@
 
 namespace ulnk::video {
 
-VirtualDisplay::VirtualDisplay(link::LinkClient& link, std::function<link::HeadEntry()> head_for_frame,
+VirtualDisplay::VirtualDisplay(link::LinkClient& link, std::function<link::HeadEntry(uint64_t)> head_for_frame,
                                uint32_t fps, uint32_t bitrate_kbps, LogFn log)
     : link_(link),
       head_for_frame_(std::move(head_for_frame)),
@@ -56,6 +56,7 @@ bool VirtualDisplay::Prepare(uint64_t& luid) {
 }
 
 void VirtualDisplay::Present(const vr::PresentInfo_t* info, uint32_t info_size) {
+    const uint64_t entered = now_ns();
     ++presents_;
     if (!info || info_size < sizeof(vr::PresentInfo_t) || !device_) {
         ++failed_;
@@ -119,7 +120,10 @@ void VirtualDisplay::Present(const vr::PresentInfo_t* info, uint32_t info_size) 
     context_->CopyResource(slot->texture.Get(), it->second.Get());
     keyed->ReleaseSync(0);
     slot->frame_id = info->nFrameId;
-    slot->pose = head_for_frame_ ? head_for_frame_() : link::HeadEntry{};
+    slot->entered_ns = entered;
+    slot->ready_ns = now_ns();
+    // The pose as of the moment the compositor handed the picture over, not as of now.
+    slot->pose = head_for_frame_ ? head_for_frame_(slot->ready_ns - entered) : link::HeadEntry{};
     slot->order = ++order_;
     slot->state = State::Pending;
     ++copied_;
@@ -194,6 +198,11 @@ bool VirtualDisplay::ensure_encoder(const D3D11_TEXTURE2D_DESC& desc) {
 
 namespace {
 constexpr size_t kMaxPicture = 255000;  // under the 262,140-byte frame payload limit
+
+uint32_t micros(uint64_t ns) {
+    const uint64_t us = ns / 1000;
+    return us > 0xffffffffULL ? 0xffffffffu : uint32_t(us);
+}
 }
 
 void VirtualDisplay::worker() {
@@ -260,6 +269,14 @@ void VirtualDisplay::worker() {
                 frame.id = slot->frame_id;
                 frame.keyframe = out.keyframe;
                 frame.render_pose = slot->pose;
+                // Where the time went, for the server's latency summary (durations only: the two
+                // processes do not share a clock).
+                const uint64_t sending = now_ns();
+                frame.has_timing = true;
+                frame.timing.copy_us = micros(slot->ready_ns - slot->entered_ns);
+                frame.timing.wait_us = micros(encode_started - slot->ready_ns);
+                frame.timing.encode_us = micros(sending - encode_started);
+                frame.timing.age_us = micros(sending - slot->entered_ns);
                 frame.data = out.data.data();
                 frame.size = uint32_t(out.data.size());
                 if (link_.send_frame(frame)) {

@@ -98,3 +98,10 @@ The raw `OK` message carries the display refresh rate (see `docs/protocol/12-str
 sets `Prop_DisplayFrequency_Float`. Set both to the same value, for example `--refresh-hz 120`
 with `fps` 120. Unverified on a headset: whether the headset switches to the rate, and whether
 the encoder keeps up (the performance panel's "Encode time" must stay under the frame time).
+
+## Latency and codec notes
+
+- **Timing:** every picture from the driver is timed (driver copy, encoder wait, encode, send; server queue and write). The console prints p50/p95 every ten seconds and the performance panel shows them (see `docs/driver-link.md`). Read these before changing anything to fix lag. Verified with unit and loopback tests only; no headset run yet.
+- **Events, not polling:** the driver feed wakes the session loop when a picture is queued, so a picture waits for no timer (an idle stream keeps a 20 ms watchdog only).
+- **AV1:** not available on this project's current hardware path. Hardware AV1 encode needs an NVIDIA RTX 40 series (Ada) or AMD RX 7000 series GPU; an RTX 3060 (Ampere) has none, and a software AV1 encoder cannot hold low latency at VR sizes. Nothing in the captures shows Air Link negotiating AV1 (the official plugin logs \"HEVC\"), so the headset side is unknown too. Keep HEVC; revisit if the codec field in the session setup is decoded.
+- **Size and bit rate:** the only verified limit is one slice frame of 262,140 bytes per picture (about 151 Mb/s at 72 pictures per second). The official client sent one frame per picture at 5408x2912, 120 Hz in the capture, with predicted pictures. We send intra-only pictures at 960x1088 per eye by default; more pixels or bits need verified predicted-picture flags or verified multi-slice framing. Neither is enabled.

@@ -132,6 +132,7 @@ fn a_driver_with_the_token_streams_frames_in_and_tracking_out() {
         frame_id: 3,
         keyframe: true,
         render_pose: None,
+        timing: None,
         data: vec![1, 2, 3],
     };
     d.send(Message::Frame(frame.clone()));

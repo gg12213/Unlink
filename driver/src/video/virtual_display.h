@@ -29,9 +29,11 @@ namespace ulnk::video {
 class VirtualDisplay final : public vr::IVRVirtualDisplay {
 public:
     using LogFn = std::function<void(const char*)>;
-    // `head_for_frame` returns the head pose the compositor is rendering for right now; it is
-    // echoed in each frame so the headset can reproject (docs/driver-link.md).
-    VirtualDisplay(link::LinkClient& link, std::function<link::HeadEntry()> head_for_frame,
+    // `head_for_frame(extra_age_ns)` returns the head pose the compositor rendered with. The
+    // argument is how long ago Present() was entered: the pose is looked up as of that moment, so
+    // time spent copying the picture does not shift it. Echoed in each frame so the headset can
+    // reproject (docs/driver-link.md).
+    VirtualDisplay(link::LinkClient& link, std::function<link::HeadEntry(uint64_t extra_age_ns)> head_for_frame,
                    uint32_t fps, uint32_t bitrate_kbps, LogFn log);
     ~VirtualDisplay();
 
@@ -68,6 +70,8 @@ private:
         State state = State::Free;
         uint64_t frame_id = 0, order = 0;
         link::HeadEntry pose;
+        uint64_t entered_ns = 0;  // Present() was entered
+        uint64_t ready_ns = 0;    // the copy finished
     };
 
     uint64_t now_ns() const;
@@ -75,7 +79,7 @@ private:
     bool ensure_encoder(const D3D11_TEXTURE2D_DESC& desc);
 
     link::LinkClient& link_;
-    std::function<link::HeadEntry()> head_for_frame_;
+    std::function<link::HeadEntry(uint64_t)> head_for_frame_;
     uint32_t fps_, bitrate_kbps_;
     LogFn log_;
 

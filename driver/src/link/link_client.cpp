@@ -244,6 +244,12 @@ bool LinkClient::serve(uintptr_t sock, const LinkTarget& target) {
                 snapshot_.floor_revision += 1;
                 break;
             }
+            case Kind::Latency: {
+                std::lock_guard<std::mutex> lock(mutex_);
+                snapshot_.latency = m.latency;
+                snapshot_.latency_revision += 1;
+                break;
+            }
             case Kind::Bye:
                 return welcomed;
             default:

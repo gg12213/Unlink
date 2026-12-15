@@ -356,7 +356,7 @@ public:
         right_motion_.set_alpha(alpha);
         link_.start();
         display_ = std::make_unique<ulnk::video::VirtualDisplay>(
-            link_, [this] { return head_for_frame(); }, fps, mbps * 1000, [](const char* m) { log(m); });
+            link_, [this](uint64_t extra_age_ns) { return head_for_frame(extra_age_ns); }, fps, mbps * 1000, [](const char* m) { log(m); });
         {
             // 1 keeps every picture a keyframe (verified); 0 allows predicted pictures, far more
             // efficient but unverified against the headset. min_qp is the quality floor that keeps
@@ -432,11 +432,11 @@ private:
     // The head pose the compositor is rendering for, echoed with each frame. SteamVR does not
     // say which pose a Present() used, so this is the newest one the driver has published:
     // an approximation, to be measured on hardware.
-    ulnk::link::HeadEntry head_for_frame() {
+    ulnk::link::HeadEntry head_for_frame(uint64_t extra_age_ns) {
         std::lock_guard<std::mutex> lock(head_mutex_);
         // The pose from `render_pose_age_ms` ago: SteamVR picked the pose it rendered with before
         // the picture reached Present. Tunable (driver settings) because it is measured by eye.
-        const int64_t age = int64_t(double(render_pose_age_ms_.load()) * 1e6);
+        const int64_t age = int64_t(double(render_pose_age_ms_.load()) * 1e6) + int64_t(extra_age_ns);
         const int64_t lead = int64_t(double(render_lead_ms_) * 1e6);
         const auto entry = history_.predicted(int64_t(steady_ns()) - age, lead, head_gain_);
         return entry.valid ? entry : head_;
@@ -559,6 +559,18 @@ private:
         out->pose_age_ms = pose_age_ms_.load();
         out->dropped = s.dropped;
         out->failed = s.failed;
+        {
+            const LinkSnapshot snap = link_.snapshot();
+            const auto& l = snap.latency;
+            const bool have = snap.latency_revision != 0 && link_.connected();
+            out->latency_samples = have ? l.samples : 0u;
+            out->latency_total_p50_ms = float(l.total_p50_us) / 1000.f;
+            out->latency_total_p95_ms = float(l.total_p95_us) / 1000.f;
+            out->latency_encode_p50_ms = float(l.encode_p50_us) / 1000.f;
+            out->latency_encode_p95_ms = float(l.encode_p95_us) / 1000.f;
+            out->latency_server_p50_ms = float(l.server_p50_us) / 1000.f;
+            out->latency_server_p95_ms = float(l.server_p95_us) / 1000.f;
+        }
         out->connected = link_.connected() ? 1u : 0u;
         out->eye_w = s.width / 2;
         out->eye_h = s.height;

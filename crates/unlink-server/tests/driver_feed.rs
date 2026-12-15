@@ -6,7 +6,7 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use unlink_proto::driver_link::{
-    Controller, Decoder, Frame, LinkState, Message, Pose, StreamConfig, Tracking,
+    Controller, Decoder, Frame, FrameTiming, LinkState, Message, Pose, StreamConfig, Tracking,
 };
 use unlink_server::control_session::{Notice, Stage};
 use unlink_server::driver_feed::DriverFeed;
@@ -121,6 +121,7 @@ fn driver_frames_become_pictures_only_while_the_headset_is_ready() {
         frame_id: id,
         keyframe: true,
         render_pose: Some(pose(42)),
+        timing: None,
         data: access_unit(),
     };
     // No headset yet: the frame is dropped, not queued for later.
@@ -149,6 +150,7 @@ fn driver_frames_become_pictures_only_while_the_headset_is_ready() {
         frame_id: id,
         keyframe: false,
         render_pose: None,
+        timing: None,
         data: vec![0, 0, 0, 1, 2, 1, byte],
     };
     driver.send(Message::Frame(frame(6)));
@@ -165,6 +167,7 @@ fn driver_frames_become_pictures_only_while_the_headset_is_ready() {
         frame_id: 5,
         keyframe: false,
         render_pose: None,
+        timing: None,
         data: vec![1, 2, 3],
     }));
     std::thread::sleep(Duration::from_millis(100));
@@ -216,4 +219,60 @@ fn a_driver_that_connects_late_is_told_the_current_state() {
     driver.recv_until(|m| *m == Message::Status(LinkState::Starting));
     drop(feed);
     assert!(!d.join("driver-link.token").exists());
+}
+
+#[test]
+fn a_queued_picture_wakes_the_session_loop_and_is_timed_end_to_end() {
+    use std::sync::mpsc;
+    use unlink_server::listener::NetEvent;
+
+    let d = dir("wake");
+    let feed = DriverFeed::start(&d).unwrap();
+    let (tx, rx) = mpsc::channel();
+    feed.set_waker(tx);
+    let mut driver = Driver::connect(&d);
+    driver.recv_until(|m| matches!(m, Message::Welcome { .. }));
+    driver.recv_until(|m| *m == Message::Status(LinkState::Idle));
+    feed.on_notice(&Notice::Reached(Stage::Established));
+    driver.recv_until(|m| *m == Message::Status(LinkState::Starting));
+
+    let timing = FrameTiming {
+        copy_us: 100,
+        wait_us: 200,
+        encode_us: 3_000,
+        age_us: 5_000,
+    };
+    driver.send(Message::Frame(Frame {
+        frame_id: 1,
+        keyframe: true,
+        render_pose: Some(pose(7)),
+        timing: Some(timing),
+        data: access_unit(),
+    }));
+    // The wake arrives by itself: nothing polls.
+    let woke = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(woke, NetEvent::Wake));
+
+    let mut source = feed.source();
+    let pic = source().expect("the woken session finds the picture");
+    let t = pic.timing.expect("every driver picture is timed");
+    assert_eq!(t.driver, Some(timing));
+    assert!(t.popped_at.unwrap() >= t.received_at);
+    // The picture's own pose is kept, not replaced by a newer one.
+    assert_eq!(pic.pose.unwrap().timestamp_ns, 7);
+
+    assert!(feed.latency_summary().is_none());
+    feed.on_notice(&Notice::PictureSent(t));
+    let s = feed.latency_summary().unwrap();
+    assert_eq!(s.samples, 1);
+    assert_eq!(s.encode, (3_000, 3_000));
+    assert!(
+        s.total.0 >= 5_000,
+        "the driver's 5 ms are part of the total"
+    );
+
+    // The panel gets its summary within a second or so of timed pictures.
+    std::thread::sleep(Duration::from_millis(1_050));
+    feed.on_notice(&Notice::PictureSent(t));
+    driver.recv_until(|m| matches!(m, Message::Latency(l) if l.encode_p50_us == 3_000));
 }

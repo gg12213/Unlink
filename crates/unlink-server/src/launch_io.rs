@@ -150,6 +150,11 @@ pub fn run_launch(
                 }
                 conns.remove(&id);
             }
+            Some(NetEvent::Wake) => {
+                if let Some(a) = &mut active {
+                    out = Some(a.session.tick(t_ns));
+                }
+            }
             Some(NetEvent::UserConfirmed | NetEvent::UserRejected) => {}
             Some(NetEvent::Cancel) => outcome = Some(LaunchOutcome::Cancelled),
         }

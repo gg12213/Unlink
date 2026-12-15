@@ -76,6 +76,23 @@ int main() {
         CHECK(hex(encode_frame(f)) ==
               "3e000000110000000100000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000002000000aabb");
     }
+    {
+        // Timing is announced by flag bit 1 and adds four words after the head entry.
+        FrameMsg f;
+        f.id = 1;
+        f.keyframe = true;
+        const uint8_t data[2] = {0xaa, 0xbb};
+        f.data = data;
+        f.size = 2;
+        const auto plain = encode_frame(f);
+        f.has_timing = true;
+        f.timing = {1, 2, 3, 4};
+        const auto timed = encode_frame(f);
+        CHECK(timed.size() == plain.size() + 16);
+        CHECK(timed[16] == 3 && plain[16] == 1);
+        CHECK(hex(std::vector<uint8_t>(timed.begin() + 60, timed.begin() + 76)) ==
+              "01000000020000000300000004000000");
+    }
     CHECK(hex(encode_bye()) == "040000003000" "0000");
 
     Decoder d;
@@ -93,6 +110,12 @@ int main() {
 
     d.push(unhex("08000000230000000000c03f").data(), 12);
     CHECK(d.next(m) && m.kind == Kind::Floor && m.floor_y == 1.5f);
+    d.push(unhex("200000002400000001000000020000000300000004000000050000000600000007000000").data(), 36);
+    CHECK(d.next(m) && m.kind == Kind::Latency && m.latency.samples == 1 && m.latency.total_p50_us == 2 &&
+          m.latency.total_p95_us == 3 && m.latency.encode_p50_us == 4 && m.latency.encode_p95_us == 5 &&
+          m.latency.server_p50_us == 6 && m.latency.server_p95_us == 7);
+    CHECK(hex(encode_latency(m.latency)) ==
+          "200000002400000001000000020000000300000004000000050000000600000007000000");
     {
         Decoder bad;
         bad.push(unhex("08000000230000000000c07f").data(), 12);  // NaN

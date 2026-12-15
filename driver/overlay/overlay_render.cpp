@@ -145,6 +145,17 @@ void render_panel(const stats::Shared& s, uint8_t* rgba) {
     SelectObject(dc, label);
     text(dc, 52, ty + th + gap + 10, L"Bit rate, last 90 seconds", kDim);
 
+    // Where the time goes (medians and the slow 5%), once the server has measured some pictures.
+    wchar_t lat[200];
+    if (s.latency_samples == 0) {
+        std::swprintf(lat, 200, L"Latency: measuring...");
+    } else {
+        std::swprintf(lat, 200, L"Latency (median / slow 5%%):  %.1f / %.1f ms to the wire   |   encode %.1f / %.1f   |   server %.1f / %.1f",
+                      double(s.latency_total_p50_ms), double(s.latency_total_p95_ms), double(s.latency_encode_p50_ms),
+                      double(s.latency_encode_p95_ms), double(s.latency_server_p50_ms), double(s.latency_server_p95_ms));
+    }
+    text(dc, 32, H - 68, lat, s.latency_samples && s.latency_total_p95_ms > 30.f ? kWarn : kDim);
+
     // One quiet line of facts.
     wchar_t foot[200];
     std::swprintf(foot, 200, L"%.0f x %.0f per eye   |   %.0f fps, %.0f Mb/s target   |   %hs   |   %.0f dropped",

@@ -12,6 +12,7 @@
 //! pose or audio topics exists yet, so a headset will stay on its loading screen.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 const NS_PER_MS: u64 = 1_000_000;
 /// Delay between the RUNTIMEIPC confirmation and the still image (the prototype waited 2 s).
@@ -26,6 +27,11 @@ const TONE_HZ: f32 = 440.0;
 const TONE_AMPLITUDE: f32 = 0.05;
 /// Frame period for the repeated still image (15 frames/s, the prototype's software rate).
 const FRAME_INTERVAL_NS: u64 = 66_666_667;
+/// Pictures sent per pass in stream mode; a full pass means more may be waiting.
+const STREAM_BURST: usize = 4;
+/// How long an idle stream waits before looking at its source again. Pictures normally wake the
+/// session as events; this only covers a wake that never came.
+const STREAM_WATCHDOG_NS: u64 = 20_000_000;
 /// Frames sent before slices start naming the mesh (the prototype's bootstrap).
 const BOOTSTRAP_FRAMES: u64 = 15;
 /// How long an unanswered clock probe blocks the next one.
@@ -137,6 +143,9 @@ pub enum Notice {
     FrameTooLarge {
         len: usize,
     },
+    /// A picture with timing was written to the headset's socket (only for pictures whose
+    /// source measured them). The receiver reads the clock: this layer has none to offer.
+    PictureSent(PictureTiming),
     /// A fresh tracking snapshot for the driver (at most every 4 ms).
     Tracking(Box<unlink_proto::driver_link::Tracking>),
     /// The headset reported the height of the floor in its tracking space (metres), and how
@@ -242,6 +251,19 @@ pub struct Picture {
     pub pose: Option<unlink_proto::tracking::Pose>,
     /// Width and height in pixels of both eyes together; `None` assumes 1920x1088.
     pub size: Option<(u32, u32)>,
+    /// What is known about the picture's journey so far; `None` for sources that do not measure.
+    pub timing: Option<PictureTiming>,
+}
+
+/// A picture's journey up to the session: the driver's own durations and two instants taken in
+/// this process (the session itself never reads a clock).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PictureTiming {
+    pub driver: Option<unlink_proto::driver_link::FrameTiming>,
+    /// When the server's link thread received the picture.
+    pub received_at: Instant,
+    /// When the session took it from the queue.
+    pub popped_at: Option<Instant>,
 }
 
 impl std::fmt::Debug for Picture {
@@ -260,6 +282,7 @@ impl Picture {
             image,
             pose: None,
             size: None,
+            timing: None,
         }
     }
 }
@@ -357,6 +380,7 @@ pub struct ControlSession {
     current: Option<Image>,
     current_pose: Option<unlink_proto::tracking::Pose>,
     current_size: Option<(u32, u32)>,
+    current_timing: Option<PictureTiming>,
     source: Option<FrameSource>,
     video_due: Option<u64>,
     video_started: bool,
@@ -426,6 +450,7 @@ impl ControlSession {
             current: None,
             current_pose: None,
             current_size: None,
+            current_timing: None,
             source: None,
             video_due: None,
             video_started: false,
@@ -1088,20 +1113,28 @@ impl ControlSession {
                 return;
             }
             // Send everything that is ready, in order (a small backlog drains at once).
-            for _ in 0..4 {
+            let mut taken = 0;
+            while taken < STREAM_BURST {
                 let Some(next) = self.source.as_mut().and_then(|s| (s.0)()) else {
                     break;
                 };
+                taken += 1;
                 self.current = Some(next.image);
                 self.current_pose = next.pose;
                 self.current_size = next.size;
+                self.current_timing = next.timing;
                 self.send_current(now, offset, out);
                 if self.failure.is_some() {
                     break;
                 }
             }
-            // No picture arrives as an event: look again in a millisecond.
-            let next = now.saturating_add(1_000_000);
+            // Pictures arrive as events (the source wakes the loop), so an idle stream only keeps
+            // a slow watchdog. A full burst may have left more behind: come back at once.
+            let next = now.saturating_add(if taken == STREAM_BURST {
+                1_000_000
+            } else {
+                STREAM_WATCHDOG_NS
+            });
             if self.video_started {
                 self.next_frame_at = next;
             } else {
@@ -1117,6 +1150,7 @@ impl ControlSession {
                 self.current = Some(next.image);
                 self.current_pose = next.pose;
                 self.current_size = next.size;
+                self.current_timing = next.timing;
             }
         }
         self.send_current(now, offset, out);
@@ -1176,6 +1210,9 @@ impl ControlSession {
                     } else {
                         self.next_frame_at + self.frame_interval_ns
                     };
+                if let Some(t) = self.current_timing.take() {
+                    out.notices.push(Notice::PictureSent(t));
+                }
                 if first {
                     out.notices.push(Notice::StillImageSent);
                     out.notices.push(Notice::MeshSent);
@@ -1946,6 +1983,105 @@ mod tests {
         for k in 1..=5 {
             assert!(s.tick(now + k * 100 * MS).to_peer.is_empty(), "no repeats");
         }
+    }
+
+    #[test]
+    fn an_idle_stream_waits_for_a_wake_and_sends_the_new_picture_at_once() {
+        use std::sync::{Arc, Mutex};
+        let secret = [7u8; 64];
+        let key = media::media_key(&secret);
+        let queue: Arc<Mutex<std::collections::VecDeque<Picture>>> = Arc::default();
+        let source: Box<dyn FnMut() -> Option<Picture> + Send> = {
+            let queue = Arc::clone(&queue);
+            Box::new(move || queue.lock().unwrap().pop_front())
+        };
+        let mut s = ControlSession::new(Timeouts::default(), 0).with_media(Media {
+            key: media::media_key(&secret),
+            video: Video::Stream(source),
+            fps: 72,
+            refresh_hz: 72,
+            haptics: None,
+            audio: None,
+            floor: false,
+            tone: false,
+        });
+        started_session(&mut s);
+        // The pose the headset reported last is NOT the pose of the picture below.
+        s.on_bytes(40 * MS, &pose_message(0, 5_000_000_000));
+        let picture = |n: u8, pose_time: i64| {
+            let mut p = Picture::new(Image {
+                config: if n == 1 {
+                    tiny_image().config
+                } else {
+                    Vec::new()
+                },
+                video: vec![n; 16],
+            });
+            p.pose = Some(unlink_proto::tracking::Pose {
+                orientation: [0.0, 0.0, 0.0, 1.0],
+                position: [0.0, 1.0, 0.0],
+                timestamp_ns: pose_time,
+            });
+            p.timing = Some(PictureTiming {
+                driver: None,
+                received_at: Instant::now(),
+                popped_at: None,
+            });
+            p
+        };
+        let now = 2030 * MS;
+        queue.lock().unwrap().push_back(picture(1, 123));
+        let out = s.tick(now);
+        assert!(
+            out.notices
+                .iter()
+                .any(|n| matches!(n, Notice::PictureSent(_))),
+            "a timed picture is reported once it is written"
+        );
+        let frames = decrypt_slices(&topic_frames(&out.to_peer), &key);
+        // The second chunk is the metadata record; its pose time is at bytes 48 to 56.
+        let meta = &frames[1].1;
+        let time = i64::from_le_bytes(meta[48..56].try_into().unwrap());
+        assert_eq!(
+            time, 123,
+            "the picture's own pose, not the latest tracked one"
+        );
+
+        // Idle: no 1 ms polling. The next look is a slow watchdog.
+        let next = s.next_deadline().expect("a deadline exists");
+        assert!(
+            next >= now + STREAM_WATCHDOG_NS,
+            "idle stream polls every {} ms",
+            (next - now) / MS
+        );
+
+        // A new picture is sent by the very next tick, however far from any timer.
+        queue.lock().unwrap().push_back(picture(2, 456));
+        let out = s.tick(now + 3 * MS);
+        let frames = decrypt_slices(&topic_frames(&out.to_peer), &key);
+        assert!(frames.iter().any(|f| f.1 == vec![2u8; 16]));
+        let meta = &frames[1].1;
+        assert_eq!(i64::from_le_bytes(meta[48..56].try_into().unwrap()), 456);
+        // A full burst asks to come back at once; a short one does not.
+        for n in 3..=8u8 {
+            queue
+                .lock()
+                .unwrap()
+                .push_back(picture(n, 1_000 + i64::from(n)));
+        }
+        let out = s.tick(now + 6 * MS);
+        let sent = decrypt_slices(&topic_frames(&out.to_peer), &key)
+            .iter()
+            .filter(|f| f.1.len() == 16)
+            .count();
+        assert_eq!(sent, STREAM_BURST);
+        assert!(s.next_deadline().unwrap() <= now + 6 * MS + MS);
+        let out = s.tick(now + 7 * MS);
+        let sent = decrypt_slices(&topic_frames(&out.to_peer), &key)
+            .iter()
+            .filter(|f| f.1.len() == 16)
+            .count();
+        assert_eq!(sent, 2, "the rest of the backlog follows");
     }
 
     fn started_session(s: &mut ControlSession) -> i64 {

@@ -28,6 +28,7 @@ enum class Type : uint16_t {
     Status = 0x0021,
     KeyframeRequest = 0x0022,
     Floor = 0x0023,
+    Latency = 0x0024,
     Bye = 0x0030,
 };
 
@@ -76,10 +77,29 @@ struct HapticMsg {
     float duration_s = 0, frequency_hz = 0, amplitude = 0;
 };
 
+// Where the driver spent its time on one picture, in microseconds. Only durations cross the
+// link: the driver and the server do not share a clock.
+struct FrameTimingMsg {
+    uint32_t copy_us = 0;    // compositor texture -> driver texture
+    uint32_t wait_us = 0;    // copy finished -> encode started
+    uint32_t encode_us = 0;  // the encoder
+    uint32_t age_us = 0;     // compositor handed the picture over -> about to send
+};
+
+// Recent picture latency measured by the server (microseconds), for the performance panel.
+struct LatencyMsg {
+    uint32_t samples = 0;
+    uint32_t total_p50_us = 0, total_p95_us = 0;
+    uint32_t encode_p50_us = 0, encode_p95_us = 0;
+    uint32_t server_p50_us = 0, server_p95_us = 0;
+};
+
 struct FrameMsg {
     uint64_t id = 0;
     bool keyframe = false;
     HeadEntry render_pose;
+    bool has_timing = false;
+    FrameTimingMsg timing;
     const uint8_t* data = nullptr;  // encode only: not owned
     uint32_t size = 0;
 };
@@ -152,10 +172,16 @@ inline std::vector<uint8_t> encode_stream_config(const StreamConfigMsg& c) {
 }
 
 inline std::vector<uint8_t> encode_frame(const FrameMsg& f) {
-    auto b = detail::start(Type::Frame, 60 + f.size);
+    auto b = detail::start(Type::Frame, 76 + f.size);
     detail::u64(b, f.id);
-    detail::u32(b, f.keyframe ? 1u : 0u);
+    detail::u32(b, (f.keyframe ? 1u : 0u) | (f.has_timing ? 2u : 0u));
     detail::head(b, f.render_pose);
+    if (f.has_timing) {
+        detail::u32(b, f.timing.copy_us);
+        detail::u32(b, f.timing.wait_us);
+        detail::u32(b, f.timing.encode_us);
+        detail::u32(b, f.timing.age_us);
+    }
     detail::u32(b, f.size);
     if (f.size) detail::put(b, f.data, f.size);
     return detail::finish(std::move(b));
@@ -189,6 +215,13 @@ inline std::vector<uint8_t> encode_status(LinkState s) {
     detail::u16(b, 0);
     return detail::finish(std::move(b));
 }
+inline std::vector<uint8_t> encode_latency(const LatencyMsg& l) {
+    auto b = detail::start(Type::Latency, 28);
+    for (uint32_t v : {l.samples, l.total_p50_us, l.total_p95_us, l.encode_p50_us, l.encode_p95_us,
+                       l.server_p50_us, l.server_p95_us})
+        detail::u32(b, v);
+    return detail::finish(std::move(b));
+}
 inline std::vector<uint8_t> encode_keyframe_request() {
     return detail::finish(detail::start(Type::KeyframeRequest, 0));
 }
@@ -196,7 +229,7 @@ inline std::vector<uint8_t> encode_keyframe_request() {
 // ---- decoding --------------------------------------------------------------------------
 
 // What the driver can receive.
-enum class Kind { Welcome, Reject, Tracking, Status, KeyframeRequest, Floor, Bye };
+enum class Kind { Welcome, Reject, Tracking, Status, KeyframeRequest, Floor, Latency, Bye };
 
 struct Message {
     Kind kind = Kind::Bye;
@@ -205,6 +238,7 @@ struct Message {
     TrackingMsg tracking;
     LinkState status = LinkState::Idle;
     float floor_y = 0;  // Kind::Floor: floor height in the headset's tracking space, metres
+    LatencyMsg latency;  // Kind::Latency
 };
 
 // Incremental decoder. `push` bytes, then call `next` until it returns false. After `failed()`
@@ -310,6 +344,19 @@ private:
             if (!std::isfinite(y) || std::fabs(y) > 20.f) return false;
             out.kind = Kind::Floor;
             out.floor_y = y;
+            return true;
+        }
+        case Type::Latency: {
+            if (n != 28) return false;
+            LatencyMsg& l = out.latency;
+            l.samples = rd32(b);
+            l.total_p50_us = rd32(b + 4);
+            l.total_p95_us = rd32(b + 8);
+            l.encode_p50_us = rd32(b + 12);
+            l.encode_p95_us = rd32(b + 16);
+            l.server_p50_us = rd32(b + 20);
+            l.server_p95_us = rd32(b + 24);
+            out.kind = Kind::Latency;
             return true;
         }
         case Type::Bye:

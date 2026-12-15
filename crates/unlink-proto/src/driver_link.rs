@@ -27,6 +27,7 @@ const T_TRACKING: u16 = 0x0020;
 const T_STATUS: u16 = 0x0021;
 const T_KEYFRAME_REQUEST: u16 = 0x0022;
 const T_FLOOR: u16 = 0x0023;
+const T_LATENCY: u16 = 0x0024;
 const T_BYE: u16 = 0x0030;
 
 /// Why the server refused a connection.
@@ -95,12 +96,47 @@ pub struct StreamConfig {
     pub bitrate_kbps: u32,
 }
 
+/// Where the time went in the driver for one picture, in microseconds (saturating).
+/// The driver and the server do not share a clock, so only durations travel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameTiming {
+    /// Copying the compositor's picture into the driver's own texture.
+    pub copy_us: u32,
+    /// Waiting for the encoder: from the copy finishing to the encode starting.
+    pub wait_us: u32,
+    /// The encoder.
+    pub encode_us: u32,
+    /// From the compositor handing the picture over to the driver sending it.
+    pub age_us: u32,
+}
+
+impl FrameTiming {
+    const WIRE_LEN: usize = 16;
+}
+
+/// A summary of recent picture latency, server to driver, for the performance panel. All values
+/// are microseconds over the most recent pictures; `total` runs from the compositor handing a
+/// picture over to its last byte being written to the headset's socket (the loopback hop between
+/// driver and server is not measured and is assumed to be negligible).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Latency {
+    pub samples: u32,
+    pub total_p50_us: u32,
+    pub total_p95_us: u32,
+    pub encode_p50_us: u32,
+    pub encode_p95_us: u32,
+    pub server_p50_us: u32,
+    pub server_p95_us: u32,
+}
+
 #[derive(Clone, PartialEq)]
 pub struct Frame {
     pub frame_id: u64,
     pub keyframe: bool,
     /// The head pose this frame was rendered for (one the server sent in `Tracking`).
     pub render_pose: Option<Pose>,
+    /// Where the driver spent its time on this picture, when it measured it.
+    pub timing: Option<FrameTiming>,
     /// One HEVC access unit in Annex B form; keyframes include VPS, SPS and PPS.
     pub data: Vec<u8>,
 }
@@ -147,6 +183,8 @@ pub enum Message {
     Floor {
         y_m: f32,
     },
+    /// Server to driver: recent picture latency, for the performance panel.
+    Latency(Latency),
     Bye,
 }
 
@@ -164,6 +202,7 @@ impl std::fmt::Debug for Message {
             Message::Status(s) => write!(f, "Status({s:?})"),
             Message::KeyframeRequest => f.write_str("KeyframeRequest"),
             Message::Floor { y_m } => write!(f, "Floor {{ y_m: {y_m} }}"),
+            Message::Latency(l) => write!(f, "{l:?}"),
             Message::Bye => f.write_str("Bye"),
         }
     }
@@ -272,11 +311,16 @@ impl Message {
             }
             Message::Frame(f) => {
                 w.u64(f.frame_id);
-                w.u32(u32::from(f.keyframe));
+                w.u32(u32::from(f.keyframe) | u32::from(f.timing.is_some()) << 1);
                 put_head(&mut w, &f.render_pose);
+                if let Some(t) = &f.timing {
+                    for v in [t.copy_us, t.wait_us, t.encode_us, t.age_us] {
+                        w.u32(v);
+                    }
+                }
                 let len = u32::try_from(f.data.len())
                     .ok()
-                    .filter(|n| *n as usize <= MAX_BODY - FRAME_FIXED)
+                    .filter(|n| *n as usize <= MAX_BODY - FRAME_FIXED - FrameTiming::WIRE_LEN)
                     .ok_or_else(|| invalid("frame data too large"))?;
                 w.u32(len);
                 w.0.extend(&f.data);
@@ -310,6 +354,20 @@ impl Message {
                 }
                 w.f32(*y_m);
                 T_FLOOR
+            }
+            Message::Latency(l) => {
+                for v in [
+                    l.samples,
+                    l.total_p50_us,
+                    l.total_p95_us,
+                    l.encode_p50_us,
+                    l.encode_p95_us,
+                    l.server_p50_us,
+                    l.server_p95_us,
+                ] {
+                    w.u32(v);
+                }
+                T_LATENCY
             }
             Message::Bye => T_BYE,
         };
@@ -480,10 +538,20 @@ pub fn decode_body(ty: u16, body: &[u8]) -> Result<Message, ProtoError> {
         T_FRAME => {
             let frame_id = r.u64()?;
             let flags = r.u32()?;
-            if flags & !1 != 0 {
+            if flags & !3 != 0 {
                 return Err(invalid("unknown frame flags"));
             }
             let render_pose = r.head()?;
+            let timing = if flags & 2 != 0 {
+                Some(FrameTiming {
+                    copy_us: r.u32()?,
+                    wait_us: r.u32()?,
+                    encode_us: r.u32()?,
+                    age_us: r.u32()?,
+                })
+            } else {
+                None
+            };
             let len = r.u32()? as usize;
             if r.0.len() != len || len == 0 {
                 return Err(invalid("frame data length mismatch"));
@@ -492,6 +560,7 @@ pub fn decode_body(ty: u16, body: &[u8]) -> Result<Message, ProtoError> {
                 frame_id,
                 keyframe: flags & 1 != 0,
                 render_pose,
+                timing,
                 data: std::mem::take(&mut r.0).to_vec(),
             })
         }
@@ -543,6 +612,15 @@ pub fn decode_body(ty: u16, body: &[u8]) -> Result<Message, ProtoError> {
             }
             Message::Floor { y_m }
         }
+        T_LATENCY => Message::Latency(Latency {
+            samples: r.u32()?,
+            total_p50_us: r.u32()?,
+            total_p95_us: r.u32()?,
+            encode_p50_us: r.u32()?,
+            encode_p95_us: r.u32()?,
+            server_p50_us: r.u32()?,
+            server_p95_us: r.u32()?,
+        }),
         T_BYE => Message::Bye,
         other => {
             return Err(ProtoError::Unsupported {
@@ -646,12 +724,14 @@ mod tests {
                 frame_id: 77,
                 keyframe: true,
                 render_pose: Some(pose(3.0)),
+                timing: None,
                 data: vec![0, 0, 0, 1, 0x40, 1, 2, 3],
             }),
             Message::Frame(Frame {
                 frame_id: 78,
                 keyframe: false,
                 render_pose: None,
+                timing: None,
                 data: vec![9; 100],
             }),
             Message::Haptic(Haptic {
@@ -664,6 +744,27 @@ mod tests {
             Message::Status(LinkState::Streaming),
             Message::KeyframeRequest,
             Message::Floor { y_m: -0.621 },
+            Message::Frame(Frame {
+                frame_id: 79,
+                keyframe: false,
+                render_pose: Some(pose(4.0)),
+                timing: Some(FrameTiming {
+                    copy_us: 300,
+                    wait_us: 1_200,
+                    encode_us: 4_100,
+                    age_us: 6_000,
+                }),
+                data: vec![0, 0, 1, 2],
+            }),
+            Message::Latency(Latency {
+                samples: 512,
+                total_p50_us: 14_000,
+                total_p95_us: 22_000,
+                encode_p50_us: 4_000,
+                encode_p95_us: 6_000,
+                server_p50_us: 900,
+                server_p95_us: 2_500,
+            }),
             Message::Bye,
         ]
     }
@@ -722,6 +823,7 @@ mod tests {
             frame_id: 1,
             keyframe: true,
             render_pose: None,
+            timing: None,
             data: vec![0xAA, 0xBB],
         });
         let enc = frame.encode().unwrap();
@@ -816,6 +918,7 @@ mod tests {
             frame_id: 1,
             keyframe: false,
             render_pose: None,
+            timing: None,
             data: Vec::new(),
         });
         let mut d = Decoder::new();
@@ -835,6 +938,7 @@ mod tests {
                 frame_id: 1,
                 keyframe: true,
                 render_pose: None,
+                timing: None,
                 data: vec![0xCD; 4]
             }
         );
@@ -864,6 +968,57 @@ mod tests {
         .encode()
         .unwrap();
         bad[8] = b'X';
+        let mut d = Decoder::new();
+        d.push(&bad);
+        assert!(d.next_message().is_err());
+    }
+
+    #[test]
+    fn frame_timing_and_latency_have_fixed_encodings() {
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let m = Message::Latency(Latency {
+            samples: 1,
+            total_p50_us: 2,
+            total_p95_us: 3,
+            encode_p50_us: 4,
+            encode_p95_us: 5,
+            server_p50_us: 6,
+            server_p95_us: 7,
+        });
+        assert_eq!(
+            hex(&m.encode().unwrap()),
+            "200000002400000001000000020000000300000004000000050000000600000007000000"
+        );
+        // Flag bit 1 announces the four timing words after the head entry; without it the
+        // frame is exactly the older layout.
+        let with = Message::Frame(Frame {
+            frame_id: 1,
+            keyframe: false,
+            render_pose: None,
+            timing: Some(FrameTiming {
+                copy_us: 1,
+                wait_us: 2,
+                encode_us: 3,
+                age_us: 4,
+            }),
+            data: vec![0, 0, 1],
+        })
+        .encode()
+        .unwrap();
+        let without = Message::Frame(Frame {
+            frame_id: 1,
+            keyframe: false,
+            render_pose: None,
+            timing: None,
+            data: vec![0, 0, 1],
+        })
+        .encode()
+        .unwrap();
+        assert_eq!(with.len(), without.len() + 16);
+        assert_eq!(with[8 + 8], 2, "flags: timing present");
+        assert_eq!(without[8 + 8], 0);
+        let mut bad = with.clone();
+        bad[8 + 8] = 4; // an unknown flag stays an error
         let mut d = Decoder::new();
         d.push(&bad);
         assert!(d.next_message().is_err());
