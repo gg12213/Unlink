@@ -43,6 +43,9 @@ void log(const char* message) { vr::VRDriverLog()->Log(message); }
 // Size of one eye's picture; the stream is both eyes side by side. Set from the driver settings
 // before SteamVR asks (eye_width, eye_height).
 uint32_t g_fps = 72;
+// Time from SteamVR's idea of the display moment to light reaching the eyes: our encode, the
+// network, the headset's decode. SteamVR extrapolates the controllers that far ahead (milliseconds).
+float g_photon_ms = 25.f;
 uint32_t g_eye_w = 960;
 uint32_t g_eye_h = 1088;
 
@@ -137,6 +140,7 @@ public:
                              "{oculus}/icons/quest_headset_searching.gif");
         p->SetFloatProperty(c, vr::Prop_UserIpdMeters_Float, 0.064f);
         p->SetFloatProperty(c, vr::Prop_DisplayFrequency_Float, float(g_fps));
+        p->SetFloatProperty(c, vr::Prop_SecondsFromVsyncToPhotons_Float, g_photon_ms / 1000.f);
         p->SetBoolProperty(c, vr::Prop_IsOnDesktop_Bool, false);
         log("Unlink headset activated.");
         return vr::VRInitError_None;
@@ -340,14 +344,20 @@ public:
             g_eye_w = uint32_t(ew + 8) / 16 * 16;
             g_eye_h = uint32_t(eh + 8) / 16 * 16;
         }
-        render_pose_age_ms_.store(setting_float("render_pose_age_ms", 10.f, 0.f, 100.f));
+        // Negative means automatic: the app renders for about one frame after it asks for its pose,
+        // and the compositor takes a few milliseconds more before Present.
+        {
+            const float age = setting_float("render_pose_age_ms", -1.f, -1.f, 100.f);
+            render_pose_age_ms_.store(age >= 0.f ? age : 1000.f / float(fps) + 4.f);
+        }
+        g_photon_ms = setting_float("photon_latency_ms", 25.f, 0.f, 100.f);
         render_lead_ms_ = setting_float("render_lead_ms", 0.f, 0.f, 60.f);
         floor_offset_ = setting_float("floor_offset_m", 1.6f, -3.f, 3.f);
         floor_from_headset_ = setting_float("floor_from_headset", 1.f, 0.f, 1.f) > 0.5f;
         // Prediction. SteamVR extrapolates each pose from its timestamp to the moment of display
         // using the velocities given here, so noisy or too-large velocities overshoot. All of these
         // can be tuned in the driver settings; 0 gain turns prediction off.
-        controller_gain_ = setting_float("controller_prediction_gain", 0.5f, 0.f, 2.f);
+        controller_gain_ = setting_float("controller_prediction_gain", 0.8f, 0.f, 2.f);
         head_gain_ = setting_float("head_prediction_gain", 0.f, 0.f, 2.f);
         age_compensation_ = setting_float("pose_age_compensation", 1.0f, 0.f, 1.f);
         const double alpha = setting_float("velocity_smoothing", 0.4f, 0.05f, 1.f);
