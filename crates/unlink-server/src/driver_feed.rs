@@ -19,7 +19,7 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -109,6 +109,9 @@ pub struct DriverFeed {
     state: Arc<Mutex<LinkState>>,
     stop: Arc<AtomicBool>,
     haptics: Arc<AtomicU64>,
+    /// Numbers the tracking sent to the driver. Each session counts from zero, but the driver
+    /// ignores anything not newer than what it has had on this connection.
+    tracking_seq: AtomicU32,
     haptic_queue: Arc<Mutex<VecDeque<HapticEvent>>>,
     /// Wakes the session loop when a picture is queued.
     waker: Arc<Mutex<Option<Sender<NetEvent>>>>,
@@ -258,6 +261,7 @@ impl DriverFeed {
             state,
             stop,
             haptics,
+            tracking_seq: AtomicU32::new(0),
             haptic_queue,
             waker,
             latency,
@@ -344,7 +348,9 @@ impl DriverFeed {
     pub fn on_notice(&self, n: &Notice) -> Option<String> {
         match n {
             Notice::Tracking(t) => {
-                self.link.send(Message::Tracking((**t).clone()));
+                let mut t = (**t).clone();
+                t.sequence = self.tracking_seq.fetch_add(1, Ordering::Relaxed);
+                self.link.send(Message::Tracking(t));
             }
             Notice::Reached(Stage::Established) => {
                 // Pictures before this point are useless; the stream must begin with a keyframe.

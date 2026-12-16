@@ -143,6 +143,66 @@ struct Active {
     silence_reported: bool,
     last_stall_report: Option<Instant>,
     congestion: Congestion,
+    gaps: TrackingGaps,
+}
+
+/// The driver calls tracking lost after 500 ms without an update; a little less is reported, so
+/// every loss it logs has a line here to compare with.
+const TRACKING_GAP_REPORT: Duration = Duration::from_millis(450);
+
+/// Tells apart the reasons no tracking reached the driver for a while: nothing arrived from the
+/// headset, the headset sent other things but no tracking, or this program was not running its
+/// loop. If the driver logs a loss and no line appears here, the gap is after this process.
+#[derive(Default)]
+struct TrackingGaps {
+    last_tracking: Option<Instant>,
+    last_data: Option<Instant>,
+    /// Longest time without bytes from the headset since the last tracking update.
+    silence: Duration,
+    /// Longest time the loop was late or busy since the last tracking update.
+    stall: Duration,
+    /// Reads from the headset since the last tracking update.
+    reads: u32,
+}
+
+impl TrackingGaps {
+    fn data(&mut self, now: Instant) {
+        if let Some(t) = self.last_data.replace(now) {
+            self.silence = self.silence.max(now.saturating_duration_since(t));
+        }
+        self.reads += 1;
+    }
+
+    fn stalled(&mut self, by: Duration) {
+        self.stall = self.stall.max(by);
+    }
+
+    /// A tracking update is going to the driver. Returns a line if it ends a long gap.
+    fn tracking(&mut self, now: Instant) -> Option<String> {
+        let gap = self
+            .last_tracking
+            .replace(now)
+            .map(|t| now.saturating_duration_since(t));
+        let (silence, stall) = (
+            std::mem::take(&mut self.silence),
+            std::mem::take(&mut self.stall),
+        );
+        let reads = std::mem::take(&mut self.reads);
+        let gap = gap.filter(|g| *g >= TRACKING_GAP_REPORT)?;
+        let cause = if stall >= gap / 2 {
+            "this program was stalled"
+        } else if silence >= gap / 2 {
+            "nothing at all arrived from the headset (Wi-Fi, or the headset paused)"
+        } else {
+            "the headset kept sending other data, but no tracking"
+        };
+        Some(format!(
+            "Tracking: no update for {} ms: {cause}. (longest silence {} ms, longest stall here {} ms, {reads} reads)",
+            gap.as_millis(),
+            silence.as_millis(),
+            stall.as_millis()
+        ))
+    }
 }
 
 /// Notices when pictures have been held back long enough that the user sees a freeze.
@@ -213,11 +273,17 @@ pub fn run_launch(
         .map_or(MAX_POLL, |t| {
             Duration::from_millis(t.saturating_sub(now())).min(MAX_POLL)
         });
+        let waiting_since = Instant::now();
         let event = match rx.recv_timeout(wait) {
             Ok(e) => Some(e),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => Some(NetEvent::Cancel),
         };
+        let working_since = Instant::now();
+        // Waking much later than asked means this thread was not being run.
+        let late = working_since
+            .duration_since(waiting_since)
+            .saturating_sub(wait);
         let t_ns = now_ns();
         let t = t_ns / NS_PER_MS;
         let mut out: Option<Output> = None;
@@ -268,6 +334,7 @@ pub fn run_launch(
                         a.silence_reported = false;
                     }
                     a.last_data = Instant::now();
+                    a.gaps.data(a.last_data);
                 }
                 if active.as_ref().is_some_and(|a| a.client == id) {
                     out = active.as_mut().map(|a| a.session.on_bytes(t_ns, &bytes));
@@ -348,11 +415,19 @@ pub fn run_launch(
                 out.notices.extend(a.session.peer_closed(t_ns).notices);
             }
             for n in &out.notices {
+                if matches!(n, Notice::Tracking(_)) {
+                    if let Some(line) = a.gaps.tracking(Instant::now()) {
+                        report(line);
+                    }
+                }
                 on_notice(n);
                 if let Notice::Failed(f) = n {
                     outcome.get_or_insert(LaunchOutcome::Ended(f.clone()));
                 }
             }
+        }
+        if let Some(a) = &mut active {
+            a.gaps.stalled(late.max(working_since.elapsed()));
         }
         if let Some(a) = &active {
             if t.saturating_sub(last_summary) >= SUMMARY_EVERY_MS
@@ -423,6 +498,7 @@ fn start_session(
         silence_reported: false,
         last_stall_report: None,
         congestion: Congestion::default(),
+        gaps: TrackingGaps::default(),
     });
     Some(out)
 }
@@ -430,6 +506,32 @@ fn start_session(
 #[cfg(test)]
 mod writer_tests {
     use super::*;
+
+    #[test]
+    fn a_tracking_gap_is_attributed_to_the_network_the_headset_or_this_program() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let mut g = TrackingGaps::default();
+        g.data(at(0));
+        assert!(g.tracking(at(0)).is_none());
+        g.data(at(14));
+        assert!(g.tracking(at(14)).is_none(), "ordinary spacing is silent");
+
+        g.data(at(784));
+        let line = g.tracking(at(784)).unwrap();
+        assert!(line.contains("770 ms: nothing at all arrived"), "{line}");
+
+        for ms in (794..=1554).step_by(10) {
+            g.data(at(ms));
+        }
+        let line = g.tracking(at(1554)).unwrap();
+        assert!(line.contains("kept sending other data"), "{line}");
+
+        g.stalled(Duration::from_millis(700));
+        g.data(at(2324));
+        let line = g.tracking(at(2324)).unwrap();
+        assert!(line.contains("this program was stalled"), "{line}");
+    }
 
     #[test]
     fn a_long_hold_is_reported_once_and_so_is_its_end() {

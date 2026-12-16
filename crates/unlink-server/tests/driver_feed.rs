@@ -198,8 +198,20 @@ fn tracking_and_state_reach_the_driver_and_haptics_are_counted() {
     feed.on_notice(&Notice::Tracking(Box::new(snapshot.clone())));
     assert_eq!(
         driver.recv_until(|m| matches!(m, Message::Tracking(_))),
-        Message::Tracking(snapshot)
+        Message::Tracking(Tracking {
+            sequence: 0,
+            ..snapshot.clone()
+        })
     );
+    // A new session counts from zero again; the driver must still see newer numbers.
+    for expected in 1..=2 {
+        feed.on_notice(&Notice::Tracking(Box::new(Tracking {
+            sequence: 0,
+            ..snapshot.clone()
+        })));
+        let got = driver.recv_until(|m| matches!(m, Message::Tracking(_)));
+        assert!(matches!(got, Message::Tracking(t) if t.sequence == expected));
+    }
     feed.on_notice(&Notice::StillImageSent);
     driver.recv_until(|m| *m == Message::Status(LinkState::Streaming));
     driver.send(Message::Haptic(unlink_proto::driver_link::Haptic {
