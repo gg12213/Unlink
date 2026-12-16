@@ -13,6 +13,7 @@ VirtualDisplay::VirtualDisplay(link::LinkClient& link, std::function<link::HeadE
       fps_(fps ? fps : 72),
       bitrate_kbps_(bitrate_kbps),
       log_(std::move(log)),
+      rate_(bitrate_kbps, fps ? fps : 72),
       interval_ns_(1000000000ULL / (fps ? fps : 72)) {
     QueryPerformanceFrequency(&frequency_);
     if (frequency_.QuadPart) epoch_ = now_ns();
@@ -178,7 +179,9 @@ bool VirtualDisplay::ensure_encoder(const D3D11_TEXTURE2D_DESC& desc) {
     params.width = desc.Width;
     params.height = desc.Height;
     params.fps = fps_;
-    params.bitrate_kbps = bitrate_kbps_;
+    rate_.reset();
+    applied_kbps_ = logged_kbps_ = rate_.cap();
+    params.bitrate_kbps = applied_kbps_;
     params.intra_only = intra_only_;
     params.min_qp = min_qp_;
     std::string reason;
@@ -199,8 +202,6 @@ bool VirtualDisplay::ensure_encoder(const D3D11_TEXTURE2D_DESC& desc) {
 }
 
 namespace {
-constexpr size_t kMaxPicture = 255000;  // under the 262,140-byte frame payload limit
-
 uint32_t micros(uint64_t ns) {
     const uint64_t us = ns / 1000;
     return us > 0xffffffffULL ? 0xffffffffu : uint32_t(us);
@@ -248,27 +249,40 @@ void VirtualDisplay::worker() {
                 config.bitrate_kbps = bitrate_kbps_;
                 config_sent_ = link_.send_config(config);
             }
+            // Keyframes are much larger than the pictures between them and get their own rate.
+            const uint32_t want_kbps = intra_only_ ? rate_.cap() : rate_.rate(need_keyframe_);
+            if (want_kbps != applied_kbps_ && encoder_->set_bitrate(want_kbps)) applied_kbps_ = want_kbps;
             EncodedFrame out;
             std::string error;
             const uint64_t encode_started = now_ns();
             const bool encoded_ok = encoder_->encode(slot->texture.Get(), need_keyframe_, out, error);
             encode_ns_ += now_ns() - encode_started;
-            // One picture must fit one frame to the headset (262,140 bytes). The encoder cannot be
-            // made to respect that, so when a picture comes out too large the quality floor is
-            // raised a little and the encoder rebuilt; each scene settles at the lowest floor
-            // that fits. Only with predicted pictures: intra-only already runs at the safe floor.
-            if (encoded_ok && !intra_only_ && out.data.size() > kMaxPicture && min_qp_ < 44) {
-                min_qp_ += out.keyframe ? 4 : 2;
-                char note[120];
-                std::snprintf(note, sizeof(note), "Unlink picture of %zu bytes is over the frame limit: raising the quality floor to %u.", out.data.size(), min_qp_);
-                if (log_) log_(note);
-                encoder_.reset();
-                encoder_tried_ = false;
-                need_keyframe_ = true;
-                ++dropped_;
-                std::lock_guard<std::mutex> lock(mutex_);
-                slot->state = State::Free;
-                continue;
+            // One picture must fit one frame to the headset (262,140 bytes). Pictures are kept under
+            // that by steering the encoder's bit rate, down when they get close and back up when
+            // the scene calms. One that is too large anyway is dropped, and since later pictures
+            // would predict from it, the next one is a keyframe.
+            if (encoded_ok && !intra_only_) {
+                const bool fits = rate_.picture(out.data.size(), out.keyframe);
+                const uint32_t now_kbps = rate_.rate(false);
+                const uint64_t t = now_ns();
+                const uint32_t moved = now_kbps > logged_kbps_ ? now_kbps - logged_kbps_ : logged_kbps_ - now_kbps;
+                if (log_ && t - rate_logged_ns_ > 2000000000ULL && (!fits || moved * 5 > logged_kbps_)) {
+                    rate_logged_ns_ = t;
+                    logged_kbps_ = now_kbps;
+                    char note[160];
+                    if (fits)
+                        std::snprintf(note, sizeof(note), "Unlink video bit rate now %u of %u Mb/s.", now_kbps / 1000, rate_.cap() / 1000);
+                    else
+                        std::snprintf(note, sizeof(note), "Unlink picture of %zu bytes is over the frame limit; video bit rate now %u of %u Mb/s.", out.data.size(), now_kbps / 1000, rate_.cap() / 1000);
+                    log_(note);
+                }
+                if (!fits) {
+                    need_keyframe_ = true;
+                    ++dropped_;
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    slot->state = State::Free;
+                    continue;
+                }
             }
             if (encoded_ok) {
                 ++encoded_;

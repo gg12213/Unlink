@@ -24,6 +24,7 @@
 #include "link/link_client.h"
 #include "openvr_driver.h"
 #include "video/frame_encoder.h"
+#include "video/rate_control.h"
 
 namespace ulnk::video {
 
@@ -103,6 +104,9 @@ private:
     bool intra_only_ = true;
     uint32_t min_qp_ = 36;
     bool need_keyframe_ = true;
+    RateController rate_;
+    uint32_t applied_kbps_ = 0, logged_kbps_ = 0;
+    uint64_t rate_logged_ns_ = 0;
     uint64_t last_probe_ns_ = 0;
     void probe_picture(const Slot& slot);
 

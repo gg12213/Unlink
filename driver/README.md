@@ -21,7 +21,7 @@ never run against a headset.**
 
 Known gaps:
 
-- The encoder uses the Windows hardware HEVC encoder (NVIDIA, AMD and Intel expose one) and has no software fallback; only NVIDIA was tried. Frames are single-slice, so a frame over 262,140 bytes cannot be sent yet: the probe's largest 1080-line frame at 100 Mb/s was about 199 KB, but a larger keyframe could exceed the limit. The first SteamVR run produced keyframes of 514 to 524 KB, all skipped by the server. Codec properties only take effect when set before the media types, and a quantiser floor (`min_qp`, 36) now keeps even a worst-case noise picture at 238 KB in the probe (`PROBE_NOISE=1`); the cost is sharpness until a picture can span several frames.
+- The encoder uses the Windows hardware HEVC encoder (NVIDIA, AMD and Intel expose one) and has no software fallback; only NVIDIA was tried. A picture is one frame to the headset, at most 262,140 bytes; the official client does the same and is not seen splitting pictures, even at its 200 Mb/s setting. Pictures are kept under the limit by steering the encoder's bit rate between pictures (`src/video/rate_control.h`): down when they get close, back up when the scene calms. A picture that is too large anyway is dropped and followed by a keyframe. The NVIDIA transform takes a new bit rate mid-stream but ignores a new quantiser floor, so `min_qp` is fixed for the life of the encoder.
 - SteamVR does not say which head pose a `Present()` used; the driver echoes the newest pose it
   published. Measure on hardware.
 - Display geometry (resolution, field of view, no distortion) is a placeholder, not calibrated.
@@ -58,12 +58,12 @@ Edit `resources/settings/default.vrsettings` in the installed driver folder (res
 | `velocity_smoothing` | 0.4 | 0.05 to 1: how fast the velocity estimate follows new samples (lower is smoother). |
 | `pose_age_compensation` | 1.0 | 0 to 1: how much of a sample's age SteamVR is told to extrapolate over. |
 | `intra_only` | 0 | 1: every picture a keyframe (the safe, low-quality mode that was verified first). 0: predicted pictures, far more efficient; this ran on the headset at 3840x2080 without being reported broken. |
-| `min_qp` | 14 | Starting quality floor (lower is sharper, 0 to 51). A picture over the 255,000-byte limit raises it by 2 to 4 and rebuilds the encoder, so each scene settles at the lowest floor that fits; with `intra_only` 1 it is fixed (use 36). |
+| `min_qp` | 14 | Quality floor (lower is sharper, 0 to 51), fixed while the encoder runs. With `intra_only` 1 use 36. |
 | `render_lead_ms` | 0 | Only used with a head gain above 0: moves the echoed pose ahead along the motion, like SteamVR's extrapolation. |
 | `photon_latency_ms` | 25 | How long from SteamVR's display moment until light reaches your eyes (encode, network, headset decode). SteamVR moves the controllers forward by this much using their velocity. Controllers trailing behind your real hands: raise it (30, 35). Controllers overshooting or shaking when you stop: lower it (15, 10) or lower `controller_prediction_gain`. |
 | `exact_pose` | 1 | Echo the head pose SteamVR reports the picture was rendered with (compositor frame timing), which is what keeps the world still when you move your head. 0 falls back to the estimate below. |
 | `render_pose_age_ms` | -1 (automatic: one frame plus 4 ms) | How long before a picture reaches the driver SteamVR picked the head pose it rendered with (the app's render time plus the compositor). The echoed pose is the one published this long ago. If the world swims when you move your head, try 6, 8, 12, 14; the right value makes it hold still. |
-| `fps`, `bitrate_mbps` | 72, 100 | Frame rate (also announced as the display refresh rate; match the server's `--refresh-hz`) and encoder bitrate. |
+| `fps`, `bitrate_mbps` | 72, 100 | Frame rate (also announced as the display refresh rate; match the server's `--refresh-hz`) and the quality knob: the highest average bit rate. With predicted pictures it is capped at what fits one frame per picture (about 88 Mb/s at 72 fps, 147 at 120); lower it for a weak Wi-Fi link. |
 | `eye_width`, `eye_height` | 1920, 2080 | Picture size per eye (the stream is both eyes side by side). Rounded to 16. The headset's panel is 2064x2208 per eye; the official client at its highest setting sends about 2700x2900 per eye. Larger costs GPU time. |
 
 The defaults are the quality settings. For the old safe low-resolution mode use `eye_width` 960, `eye_height` 1088, `intra_only` 1, `min_qp` 36.

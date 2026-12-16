@@ -11,6 +11,9 @@ target_include_directories(codec_test PRIVATE src)
 add_executable(pose_math_test tests/pose_math_test.cpp)
 target_include_directories(pose_math_test PRIVATE src include)
 
+add_executable(rate_control_test tests/rate_control_test.cpp)
+target_include_directories(rate_control_test PRIVATE src)
+
 add_executable(target_test tests/target_test.cpp src/link/link_client.cpp)
 target_include_directories(target_test PRIVATE src)
 target_link_libraries(target_test PRIVATE ws2_32)
@@ -19,6 +22,7 @@ enable_testing()
 add_test(NAME codec_test COMMAND codec_test)
 add_test(NAME pose_math_test COMMAND pose_math_test)
 add_test(NAME target_test COMMAND target_test)
+add_test(NAME rate_control_test COMMAND rate_control_test)
 
 # The performance panel, drawn by a small overlay application the driver starts. The import
 # library for SteamVR's openvr_api.dll is generated from a list of its exports, so no binary is

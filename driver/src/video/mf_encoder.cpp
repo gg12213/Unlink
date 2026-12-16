@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "video/frame_encoder.h"
+#include "video/rate_control.h"
 
 namespace ulnk::video {
 namespace {
@@ -76,6 +77,15 @@ public:
 
     const char* name() const override { return name_.c_str(); }
 
+    bool set_bitrate(uint32_t kbps) override {
+        if (!codec_) return false;
+        VARIANT v;
+        VariantInit(&v);
+        v.vt = VT_UI4;
+        v.ulVal = kbps * 1000u;
+        return SUCCEEDED(codec_->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v));
+    }
+
     bool init(ID3D11Device* device, const EncoderParams& params, std::string& reason) {
         params_ = params;
         const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -127,19 +137,6 @@ public:
             v.vt = VT_UI4;
             v.ulVal = 1;
             codec_->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
-        }
-        // With predicted pictures the floor can be low (spend the bit rate), but a keyframe at a
-        // low floor would exceed one frame: use the higher floor for keyframes only.
-        if (codec_ && !params_.intra_only) {
-            const bool key = force_keyframe || index_ == 1;  // index_ was incremented above
-            const uint32_t want = key ? (params_.key_min_qp > params_.min_qp ? params_.key_min_qp : params_.min_qp) : params_.min_qp;
-            if (want != current_qp_) {
-                VARIANT q;
-                VariantInit(&q);
-                q.vt = VT_UI4;
-                q.ulVal = want;
-                if (SUCCEEDED(codec_->SetValue(&CODECAPI_AVEncVideoMinQP, &q))) current_qp_ = want;
-            }
         }
         hr = transform_->ProcessInput(0, sample.Get(), 0);
         if (FAILED(hr)) return fail(error, hr_text("ProcessInput", hr));
@@ -256,14 +253,13 @@ private:
         set_codec("CODECAPI_AVLowLatencyMode", CODECAPI_AVLowLatencyMode, VT_BOOL, 1);
         set_codec("CODECAPI_AVEncCommonRateControlMode", CODECAPI_AVEncCommonRateControlMode, VT_UI4, eAVEncCommonRateControlMode_CBR);
         set_codec("CODECAPI_AVEncCommonMeanBitRate", CODECAPI_AVEncCommonMeanBitRate, VT_UI4, params_.bitrate_kbps * 1000u);
-        // Bound the rate-control buffer so one frame cannot exceed what a single slice frame can
-        // carry (262,140 bytes = 2.09 Mbit). Best effort: the encoder may ignore it.
+        // Bound the rate-control buffer so one picture stays near what a single slice frame can
+        // carry. The unit is bytes. A soft limit: scene cuts still exceed it.
         {
             const unsigned fps = params_.fps ? params_.fps : 72;
-            const unsigned long long per_frame = params_.bitrate_kbps * 1000ull / fps;
-            const unsigned long long cap = 1900000ull;
             set_codec("CODECAPI_AVEncCommonBufferSize", CODECAPI_AVEncCommonBufferSize, VT_UI4,
-                      static_cast<unsigned>(per_frame * 14 / 10 < cap ? per_frame * 14 / 10 : cap));
+                      params_.buffer_bytes ? params_.buffer_bytes
+                                           : vbv_buffer_bytes(params_.bitrate_kbps, fps));
         }
         // Lowest quantiser the encoder may use. Without a floor the first keyframe came out at
         // 0.5 to 0.9 MB, far over the 262,140-byte frame limit; QP 36 kept a worst-case noise
@@ -510,7 +506,6 @@ private:
     DWORD out_size_ = 1u << 20;
     int need_input_ = 0, have_output_ = 0;
     std::vector<uint8_t> header_;
-    uint32_t current_qp_ = 0;
     std::deque<EncodedFrame> pending_;
     HANDLE timer_ = nullptr;
 };

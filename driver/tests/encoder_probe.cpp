@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "video/frame_encoder.h"
+#include "video/rate_control.h"
 
 using Microsoft::WRL::ComPtr;
 using namespace ulnk::video;
@@ -40,7 +41,21 @@ int main(int argc, char** argv) {
     const int frames = argc > 6 ? std::atoi(argv[6]) : 120;
     if (const char* v = std::getenv("PROBE_PREDICTED")) params.intra_only = std::atoi(v) == 0;
     if (const char* v = std::getenv("PROBE_MINQP")) params.min_qp = unsigned(std::atoi(v));
-    if (const char* v = std::getenv("PROBE_KEYQP")) params.key_min_qp = unsigned(std::atoi(v));
+    // PROBE_CONTROL runs the driver's rate controller and counts what would have been sent.
+    const bool control = std::getenv("PROBE_CONTROL") != nullptr;
+    RateController rate(params.bitrate_kbps, params.fps);
+    if (control) params.bitrate_kbps = rate.cap();
+    uint32_t applied = params.bitrate_kbps;
+    bool want_key = false;
+    size_t sent = 0, too_large = 0, sent_bytes = 0;
+    if (const char* v = std::getenv("PROBE_BUFFER")) params.buffer_bytes = unsigned(std::atoi(v));
+    // Every N frames the picture switches between the clean pattern and heavy noise (scene cuts).
+    const int cuts = std::getenv("PROBE_CUTS") ? std::atoi(std::getenv("PROBE_CUTS")) : 0;
+    // From frame PROBE_RATE_FRAME on, the bit rate is PROBE_RATE_TO kb/s (tests changing it mid-stream).
+    const int rate_frame = std::getenv("PROBE_RATE_FRAME") ? std::atoi(std::getenv("PROBE_RATE_FRAME")) : -1;
+    const int amplitude = std::getenv("PROBE_AMPLITUDE") ? std::atoi(std::getenv("PROBE_AMPLITUDE")) : 3;
+    const int rate_to = std::getenv("PROBE_RATE_TO") ? std::atoi(std::getenv("PROBE_RATE_TO")) : 0;
+    std::vector<size_t> sizes;
 
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
@@ -78,11 +93,13 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> pixels(size_t(params.width) * params.height * 4);
     size_t total = 0, keyframes = 0, produced = 0, largest = 0;
     int bad = 0;
-    const bool noise = std::getenv("PROBE_NOISE") != nullptr;
+    bool noise = std::getenv("PROBE_NOISE") != nullptr;
     uint32_t seed = 12345;
     double encode_ms = 0;
     for (int f = 0; f < frames; ++f) {
         // A coloured gradient with a moving bar, so the codec has real motion to code.
+        if (cuts > 0) noise = (f / cuts) % 2 == 1;
+        if (f == rate_frame) std::printf("bitrate change accepted: %d\n", int(encoder->set_bitrate(uint32_t(rate_to))));
         const uint32_t bar = uint32_t(f * 16) % params.width;
         for (uint32_t y = 0; y < params.height; ++y)
             for (uint32_t x = 0; x < params.width; ++x) {
@@ -95,11 +112,16 @@ int main(int argc, char** argv) {
                 if (noise) {
                     seed = seed * 1664525u + 1013904223u;
                     const int n = int(seed >> 24) - 128;
-                    for (int c = 0; c < 3; ++c) p[c] = uint8_t(std::clamp(int(p[c]) + n / 3, 0, 255));
+                    for (int c = 0; c < 3; ++c) p[c] = uint8_t(std::clamp(int(p[c]) + n / amplitude, 0, 255));
                 }
             }
         context->UpdateSubresource(texture.Get(), 0, nullptr, pixels.data(), params.width * 4, 0);
-        const bool force = f == 0 || f == frames / 2;
+        const bool force = f == 0 || f == frames / 2 || want_key;
+        if (control) {
+            const uint32_t want = rate.rate(force);
+            if (want != applied && encoder->set_bitrate(want)) applied = want;
+            if (force) want_key = true;
+        }
         EncodedFrame frame;
         std::string error;
         const auto t0 = std::chrono::steady_clock::now();
@@ -112,6 +134,12 @@ int main(int argc, char** argv) {
         }
         if (!got) continue;
         ++produced;
+        sizes.push_back(frame.data.size());
+        if (control) {
+            if (frame.keyframe) want_key = false;
+            if (rate.picture(frame.data.size(), frame.keyframe)) ++sent, sent_bytes += frame.data.size();
+            else ++too_large, want_key = true;
+        }
         total += frame.data.size();
         if (frame.data.size() > largest) largest = frame.data.size();
         std::fwrite(frame.data.data(), 1, frame.data.size(), out);
@@ -129,6 +157,24 @@ int main(int argc, char** argv) {
         }
     }
     std::fclose(out);
+    if (control)
+        std::printf("controlled: sent=%zu too_large=%zu mean_sent=%zu\n", sent, too_large, sent ? sent_bytes / sent : 0);
+    if (rate_frame > 0 && sizes.size() > size_t(rate_frame) + 8) {
+        size_t before = 0, after = 0, nb = 0, na = 0;
+        for (size_t i = 8; i < sizes.size(); ++i) {
+            if (int(i) == frames / 2) continue;  // the forced keyframe
+            if (int(i) < rate_frame) before += sizes[i], ++nb;
+            else if (int(i) >= rate_frame + 4) after += sizes[i], ++na;
+        }
+        std::printf("mean bytes before the change=%zu after=%zu\n", nb ? before / nb : 0, na ? after / na : 0);
+    }
+    if (!sizes.empty()) {
+        std::vector<size_t> sorted = sizes;
+        std::sort(sorted.begin(), sorted.end());
+        size_t over = 0;
+        for (size_t s : sizes) over += s > 255000;
+        std::printf("p50=%zu p95=%zu over_limit=%zu\n", sorted[sorted.size() / 2], sorted[sorted.size() * 95 / 100], over);
+    }
     std::printf("frames in=%d out=%zu keyframes=%zu bytes=%zu largest=%zu (limit 262140) avg_encode=%.2f ms\n",
                 frames, produced, keyframes, total, largest, encode_ms / frames);
     if (produced == 0) return 6;
