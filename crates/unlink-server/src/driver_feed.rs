@@ -40,6 +40,54 @@ const MAX_QUEUE: usize = 6;
 const PANEL_EVERY: Duration = Duration::from_secs(1);
 const CONSOLE_EVERY: Duration = Duration::from_secs(10);
 
+/// How long to wait for a requested keyframe before asking again, and before telling the user.
+const KEYFRAME_FIRST_RETRY: Duration = Duration::from_millis(300);
+const KEYFRAME_RETRY: Duration = Duration::from_millis(500);
+const KEYFRAME_REPORT: Duration = Duration::from_secs(2);
+
+/// While a keyframe is needed nothing can be shown, and the encoder never makes one on its own
+/// (its keyframe interval is an hour), so one lost request would freeze the picture for good.
+/// This keeps asking until one arrives.
+#[derive(Debug, Default)]
+struct KeyframeWatch {
+    since: Option<Instant>,
+    asked: Option<Instant>,
+    reported: bool,
+}
+
+impl KeyframeWatch {
+    /// Returns whether to ask the driver now, and a line for the user if there is news.
+    fn poll(&mut self, now: Instant, waiting: bool) -> (bool, Option<String>) {
+        if !waiting {
+            let was = std::mem::take(self);
+            let line = was.since.filter(|_| was.reported).map(|t| {
+                format!(
+                    "Video: no longer waiting for a keyframe (after {:.1} s).",
+                    now.duration_since(t).as_secs_f32()
+                )
+            });
+            return (false, line);
+        }
+        let since = *self.since.get_or_insert(now);
+        let ask = match self.asked {
+            None => now.duration_since(since) >= KEYFRAME_FIRST_RETRY,
+            Some(t) => now.duration_since(t) >= KEYFRAME_RETRY,
+        };
+        if ask {
+            self.asked = Some(now);
+        }
+        let mut line = None;
+        if !self.reported && now.duration_since(since) >= KEYFRAME_REPORT {
+            self.reported = true;
+            line = Some(
+                "Video: the picture is paused waiting for a keyframe from SteamVR (2 s so far); still asking for one."
+                    .into(),
+            );
+        }
+        (ask, line)
+    }
+}
+
 #[derive(Debug)]
 struct LatencyStats {
     tracker: Tracker,
@@ -97,7 +145,18 @@ impl DriverFeed {
                 Arc::clone(&haptic_queue),
             );
             std::thread::spawn(move || {
+                let mut watch = KeyframeWatch::default();
                 while !stop.load(Ordering::Relaxed) {
+                    let waiting = need_key.load(Ordering::Relaxed)
+                        && link.connected()
+                        && matches!(*lock(&state), LinkState::Starting | LinkState::Streaming);
+                    let (ask, line) = watch.poll(Instant::now(), waiting);
+                    if ask {
+                        link.send(Message::KeyframeRequest);
+                    }
+                    if let Some(line) = line {
+                        crate::launch_io::report(line);
+                    }
                     let Some(event) = link.wait_event(Duration::from_millis(50)) else {
                         continue;
                     };
@@ -107,6 +166,9 @@ impl DriverFeed {
                             lock(&queue).clear();
                             let s = *lock(&state);
                             link.send(Message::Status(s));
+                            // The driver's encoder outlives its connection and would carry on
+                            // with predicted pictures, which are useless here.
+                            link.send(Message::KeyframeRequest);
                         }
                         LinkEvent::Config(c) => *lock(&config) = Some(c),
                         LinkEvent::Frame(f) => {
@@ -121,7 +183,10 @@ impl DriverFeed {
                             let image = if f.keyframe {
                                 match unlink_proto::media::split_annex_b(&f.data) {
                                     Ok(image) => image,
-                                    Err(_) => continue,
+                                    Err(_) => {
+                                        need_key.store(true, Ordering::Relaxed);
+                                        continue;
+                                    }
                                 }
                             } else if need_key.load(Ordering::Relaxed)
                                 || !(f.data.starts_with(&[0, 0, 1])
@@ -294,13 +359,10 @@ impl DriverFeed {
             }
             Notice::StillImageSent => self.set_state(LinkState::Streaming),
             Notice::PictureSent(t) => return self.record_latency(t),
-            Notice::WriteStalled { .. } => {
-                // Pictures that waited behind a full socket are stale, and dropping one breaks the
-                // prediction chain: start again from a fresh keyframe.
-                lock(&self.queue).clear();
-                self.need_key.store(true, Ordering::Relaxed);
-                self.link.send(Message::KeyframeRequest);
-            }
+            // `Notice::WriteStalled` needs nothing here. While the socket is behind, the session
+            // stops taking pictures, so they pile up in the queue and the overflow rule above
+            // drops them. Asking for a keyframe on every slow write fed the congestion instead:
+            // keyframes are the largest pictures, so each one caused the next stall.
             Notice::FrameTooLarge { .. } => {
                 // A skipped picture breaks the prediction chain: wait for a fresh keyframe.
                 lock(&self.queue).clear();
@@ -328,5 +390,32 @@ impl Drop for DriverFeed {
         if let Some(t) = self.pump.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    #[test]
+    fn asks_again_until_a_keyframe_arrives_and_reports_a_long_wait() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let mut w = KeyframeWatch::default();
+        assert_eq!(w.poll(at(0), true), (false, None));
+        assert_eq!(w.poll(at(299), true), (false, None));
+        assert!(w.poll(at(300), true).0);
+        assert!(!w.poll(at(500), true).0);
+        assert!(w.poll(at(800), true).0);
+        let (ask, line) = w.poll(at(2_000), true);
+        assert!(ask && line.unwrap().contains("paused"));
+        assert!(w.poll(at(2_600), true).1.is_none(), "reported once");
+        assert!(
+            w.poll(at(30_000), false)
+                .1
+                .unwrap()
+                .contains("no longer waiting")
+        );
+        assert_eq!(w.poll(at(31_000), false), (false, None));
     }
 }

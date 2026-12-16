@@ -279,31 +279,71 @@ fn a_queued_picture_wakes_the_session_loop_and_is_timed_end_to_end() {
 }
 
 #[test]
-fn a_stalled_socket_drops_waiting_pictures_and_asks_for_a_fresh_keyframe() {
+fn pictures_nobody_takes_are_dropped_and_a_fresh_keyframe_is_requested() {
     let d = dir("stall");
     let feed = DriverFeed::start(&d).unwrap();
     let mut driver = Driver::connect(&d);
     driver.recv_until(|m| matches!(m, Message::Welcome { .. }));
     driver.recv_until(|m| *m == Message::Status(LinkState::Idle));
+    // Connecting asks for one keyframe by itself.
+    driver.recv_until(|m| *m == Message::KeyframeRequest);
     feed.on_notice(&Notice::Reached(Stage::Established));
     driver.recv_until(|m| *m == Message::Status(LinkState::Starting));
     driver.recv_until(|m| *m == Message::KeyframeRequest);
     let mut source = feed.source();
-    let key = |id| Frame {
-        frame_id: id,
+    driver.send(Message::Frame(Frame {
+        frame_id: 1,
         keyframe: true,
         render_pose: None,
         timing: None,
         data: access_unit(),
-    };
-    driver.send(Message::Frame(key(1)));
-    eventually(|| feed.latency_summary().or(Some(Default::default())));
-    std::thread::sleep(Duration::from_millis(200));
-    // A picture is waiting, then the network stalls: the stale picture goes, a keyframe is asked for.
-    feed.on_notice(&Notice::WriteStalled { ms: 80 });
+    }));
+    // The session takes nothing (its socket is behind) while the driver keeps encoding.
+    for id in 2..=7 {
+        driver.send(Message::Frame(Frame {
+            frame_id: id,
+            keyframe: false,
+            render_pose: None,
+            timing: None,
+            data: vec![0, 0, 0, 1, 2, 1, id as u8],
+        }));
+    }
     driver.recv_until(|m| *m == Message::KeyframeRequest);
-    assert!(
-        source().is_none(),
-        "pictures that waited behind the stall are dropped"
-    );
+    assert!(source().is_none(), "nothing stale is left to send");
+}
+
+#[test]
+fn a_keyframe_that_never_comes_is_asked_for_again() {
+    let d = dir("again");
+    let feed = DriverFeed::start(&d).unwrap();
+    feed.on_notice(&Notice::Reached(Stage::Established));
+    // The request made at `Established` was lost: the driver was not connected yet.
+    let mut driver = Driver::connect(&d);
+    driver.recv_until(|m| matches!(m, Message::Welcome { .. }));
+    for _ in 0..3 {
+        driver.recv_until(|m| *m == Message::KeyframeRequest);
+    }
+}
+
+#[test]
+fn a_slow_write_alone_does_not_throw_away_a_waiting_keyframe() {
+    let d = dir("slowwrite");
+    let feed = DriverFeed::start(&d).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    feed.set_waker(tx);
+    let mut driver = Driver::connect(&d);
+    driver.recv_until(|m| matches!(m, Message::Welcome { .. }));
+    driver.recv_until(|m| *m == Message::Status(LinkState::Idle));
+    feed.on_notice(&Notice::Reached(Stage::Established));
+    driver.recv_until(|m| *m == Message::Status(LinkState::Starting));
+    driver.send(Message::Frame(Frame {
+        frame_id: 1,
+        keyframe: true,
+        render_pose: None,
+        timing: None,
+        data: access_unit(),
+    }));
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    feed.on_notice(&Notice::WriteStalled { ms: 80 });
+    assert!(feed.source()().is_some());
 }

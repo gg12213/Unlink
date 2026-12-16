@@ -13,7 +13,9 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::control_session::{ControlSession, Failure, Notice, Output, Timeouts};
+use crate::control_session::{
+    ControlSession, Failure, Notice, Output, Timeouts, VIDEO_BACKLOG_BYTES,
+};
 use crate::correlator::{Correlator, Verdict};
 use crate::listener::{Conn, NetEvent, close, next_socket_id, spawn_acceptor, spawn_reader};
 
@@ -72,12 +74,19 @@ impl Writer {
                 let ok = stream.write_all(&bytes).is_ok();
                 let mut s = lock();
                 s.writing_since = None;
+                let was = s.queued;
                 s.queued = s.queued.saturating_sub(bytes.len());
                 s.slowest = s.slowest.max(started.elapsed());
+                // Pictures were being held back: the session must look again.
+                let drained = was >= VIDEO_BACKLOG_BYTES && s.queued < VIDEO_BACKLOG_BYTES;
                 if !ok {
                     s.failed = true;
-                    drop(s);
+                }
+                drop(s);
+                if !ok || drained {
                     let _ = wake.send(NetEvent::Wake);
+                }
+                if !ok {
                     return;
                 }
             }
@@ -96,6 +105,10 @@ impl Writer {
         self.tx.send(bytes).is_ok()
     }
 
+    fn queued(&self) -> usize {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).queued
+    }
+
     fn failed(&self) -> bool {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).failed
     }
@@ -110,7 +123,7 @@ impl Writer {
 }
 
 /// Print a diagnostic without risking the session loop: a console can block its writers.
-fn report(line: String) {
+pub(crate) fn report(line: String) {
     std::thread::spawn(move || eprintln!("{line}"));
 }
 
@@ -129,6 +142,37 @@ struct Active {
     last_data: Instant,
     silence_reported: bool,
     last_stall_report: Option<Instant>,
+    congestion: Congestion,
+}
+
+/// Notices when pictures have been held back long enough that the user sees a freeze.
+#[derive(Default)]
+struct Congestion {
+    since: Option<Instant>,
+    reported: bool,
+}
+
+impl Congestion {
+    fn update(&mut self, now: Instant, queued: usize) -> Option<String> {
+        if queued < VIDEO_BACKLOG_BYTES {
+            let was = std::mem::take(self);
+            return was.since.filter(|_| was.reported).map(|t| {
+                format!(
+                    "Video: resumed after {:.1} s; the headset is accepting data again.",
+                    now.duration_since(t).as_secs_f32()
+                )
+            });
+        }
+        let since = *self.since.get_or_insert(now);
+        if self.reported || now.duration_since(since) < SILENCE_REPORT {
+            return None;
+        }
+        self.reported = true;
+        Some(
+            "Video: paused, because the headset has not taken the waiting data for 2 s (Wi-Fi). It resumes by itself."
+                .into(),
+        )
+    }
 }
 
 /// Serve launch connections on `listener` until the session ends or `Cancel` arrives.
@@ -177,6 +221,13 @@ pub fn run_launch(
         let t_ns = now_ns();
         let t = t_ns / NS_PER_MS;
         let mut out: Option<Output> = None;
+        if let Some(a) = &mut active {
+            let queued = a.writer.as_ref().map_or(0, Writer::queued);
+            a.session.set_backlog(queued);
+            if let Some(line) = a.congestion.update(Instant::now(), queued) {
+                report(line);
+            }
+        }
 
         match event {
             None => {
@@ -371,6 +422,7 @@ fn start_session(
         last_data: Instant::now(),
         silence_reported: false,
         last_stall_report: None,
+        congestion: Congestion::default(),
     });
     Some(out)
 }
@@ -378,6 +430,42 @@ fn start_session(
 #[cfg(test)]
 mod writer_tests {
     use super::*;
+
+    #[test]
+    fn a_long_hold_is_reported_once_and_so_is_its_end() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let mut c = Congestion::default();
+        let full = VIDEO_BACKLOG_BYTES;
+        assert!(c.update(at(0), full).is_none());
+        assert!(c.update(at(1_900), full).is_none());
+        assert!(c.update(at(2_100), full).unwrap().contains("paused"));
+        assert!(c.update(at(9_000), full).is_none());
+        assert!(c.update(at(9_500), 0).unwrap().contains("resumed"));
+        // A short hold says nothing at all.
+        assert!(c.update(at(10_000), full).is_none());
+        assert!(c.update(at(10_500), 0).is_none());
+    }
+
+    #[test]
+    fn draining_below_the_video_limit_wakes_the_session() {
+        use std::io::Read;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let out = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let (wake, events) = mpsc::channel();
+        let writer = Writer::start(out, wake);
+        let total = VIDEO_BACKLOG_BYTES * 2;
+        assert!(writer.send(vec![0u8; total]));
+        let mut left = total;
+        let mut buf = vec![0u8; 64 * 1024];
+        while left > 0 {
+            left -= peer.read(&mut buf).unwrap();
+        }
+        let event = events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(event, NetEvent::Wake));
+        assert_eq!(writer.queued(), 0);
+    }
 
     /// A peer that never reads fills the socket; queuing must still return at once and the
     /// stall must become visible.

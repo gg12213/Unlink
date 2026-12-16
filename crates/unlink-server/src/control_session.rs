@@ -32,6 +32,11 @@ const STREAM_BURST: usize = 4;
 /// How long an idle stream waits before looking at its source again. Pictures normally wake the
 /// session as events; this only covers a wake that never came.
 const STREAM_WATCHDOG_NS: u64 = 20_000_000;
+/// With this much already waiting to be written to the headset, no further picture is taken from
+/// the source. Writes happen on their own thread, so this is the only thing that keeps a slow
+/// network from collecting seconds of old pictures: they wait in the source instead, which drops
+/// them when it overflows. About one maximum-size picture.
+pub(crate) const VIDEO_BACKLOG_BYTES: usize = 256 * 1024;
 /// Frames sent before slices start naming the mesh (the prototype's bootstrap).
 const BOOTSTRAP_FRAMES: u64 = 15;
 /// How long an unanswered clock probe blocks the next one.
@@ -436,6 +441,12 @@ pub struct ControlSession {
     video_due: Option<u64>,
     video_started: bool,
     dropped_frames: u64,
+    /// Bytes the caller still has to write to the headset.
+    backlog: usize,
+    /// A predicted picture was lost: nothing is sent until the next keyframe.
+    awaiting_keyframe: bool,
+    /// The parameter sets the headset has been given.
+    sent_config: Vec<u8>,
     stream: bool,
     frame_index: u64,
     slice_seq: u32,
@@ -508,6 +519,9 @@ impl ControlSession {
             video_due: None,
             video_started: false,
             dropped_frames: 0,
+            backlog: 0,
+            awaiting_keyframe: false,
+            sent_config: Vec::new(),
             stream: false,
             frame_index: 0,
             slice_seq: 0,
@@ -591,6 +605,12 @@ impl ControlSession {
 
     pub fn is_finished(&self) -> bool {
         self.failure.is_some()
+    }
+
+    /// Tell the session how many bytes from earlier outputs are not yet written to the headset.
+    /// Pictures are held back while this is high; call [`Self::tick`] again once it has fallen.
+    pub fn set_backlog(&mut self, bytes: usize) {
+        self.backlog = bytes;
     }
 
     pub fn next_deadline(&self) -> Option<u64> {
@@ -1177,10 +1197,19 @@ impl ControlSession {
             // Send everything that is ready, in order (a small backlog drains at once).
             let mut taken = 0;
             while taken < STREAM_BURST {
+                if self.backlog + out.to_peer.len() >= VIDEO_BACKLOG_BYTES {
+                    break;
+                }
                 let Some(next) = self.source.as_mut().and_then(|s| (s.0)()) else {
                     break;
                 };
                 taken += 1;
+                // Only a keyframe carries parameter sets; anything else predicts from a picture
+                // the headset never received.
+                if self.awaiting_keyframe && next.image.config.is_empty() {
+                    continue;
+                }
+                self.awaiting_keyframe = false;
                 self.current = Some(next.image);
                 self.current_pose = next.pose;
                 self.current_size = next.size;
@@ -1205,6 +1234,13 @@ impl ControlSession {
             return;
         }
         if now < due || (self.video_started && now < self.next_frame_at) {
+            return;
+        }
+        if self.backlog >= VIDEO_BACKLOG_BYTES {
+            self.next_frame_at = now.saturating_add(self.frame_interval_ns);
+            if !self.video_started {
+                self.video_due = Some(self.next_frame_at);
+            }
             return;
         }
         if let Some(source) = self.source.as_mut() {
@@ -1237,9 +1273,12 @@ impl ControlSession {
                 .current_pose
                 .or_else(|| self.latest_poses.as_ref().and_then(|p| p.head)),
         };
-        // Parameter sets travel with the first frame only.
+        // Parameter sets travel with the first frame, and again whenever they change (the driver
+        // rebuilds its encoder when a picture comes out too large).
+        let new_config = first || (!image.config.is_empty() && image.config != self.sent_config);
+        let config = new_config.then(|| image.config.clone());
         let current;
-        let image = if first {
+        let image = if new_config {
             image
         } else {
             current = Image {
@@ -1263,6 +1302,9 @@ impl ControlSession {
                 for f in frames.iter().chain(&mesh) {
                     out.to_peer.extend(f.encode());
                 }
+                if let Some(config) = config {
+                    self.sent_config = config;
+                }
                 self.slice_seq = next;
                 self.frame_index = frame_index;
                 self.video_started = true;
@@ -1284,7 +1326,11 @@ impl ControlSession {
                 // One slice frame holds at most 262,140 bytes. Skip the picture and keep the
                 // session: the headset sees a repeat of the last one.
                 self.dropped_frames += 1;
-                if self.dropped_frames.is_power_of_two() {
+                // In a stream every loss breaks prediction, so every one is reported (the source
+                // has to ask for a keyframe); the pictures after it are skipped, which also keeps
+                // the reports rare.
+                self.awaiting_keyframe = self.stream;
+                if self.stream || self.dropped_frames.is_power_of_two() {
                     out.notices.push(Notice::FrameTooLarge { len });
                 }
                 self.next_frame_at = now.saturating_add(self.frame_interval_ns);
@@ -2048,6 +2094,130 @@ mod tests {
         for k in 1..=5 {
             assert!(s.tick(now + k * 100 * MS).to_peer.is_empty(), "no repeats");
         }
+    }
+
+    /// A stream session fed from a queue the test fills; `(number, keyframe config, size)`.
+    #[allow(clippy::type_complexity)]
+    fn queued_stream() -> (
+        ControlSession,
+        std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Picture>>>,
+    ) {
+        let queue: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Picture>>> =
+            std::sync::Arc::default();
+        let source: Box<dyn FnMut() -> Option<Picture> + Send> = {
+            let queue = std::sync::Arc::clone(&queue);
+            Box::new(move || queue.lock().unwrap().pop_front())
+        };
+        let mut s = ControlSession::new(Timeouts::default(), 0).with_media(Media {
+            key: media::media_key(&[7u8; 64]),
+            video: Video::Stream(source),
+            fps: 72,
+            refresh_hz: 72,
+            haptics: None,
+            audio: None,
+            mic: None,
+            floor: false,
+            tone: false,
+        });
+        started_session(&mut s);
+        (s, queue)
+    }
+
+    fn key_picture(n: u8, len: usize) -> Picture {
+        Picture::new(Image {
+            config: tiny_image().config,
+            video: vec![n; len],
+        })
+    }
+
+    fn delta_picture(n: u8, len: usize) -> Picture {
+        Picture::new(Image {
+            config: Vec::new(),
+            video: vec![n; len],
+        })
+    }
+
+    #[test]
+    fn a_slow_network_holds_pictures_in_the_source_instead_of_queuing_them() {
+        let key = media::media_key(&[7u8; 64]);
+        let (mut s, queue) = queued_stream();
+        let now = 2030 * MS;
+        queue.lock().unwrap().push_back(key_picture(1, 16));
+        assert!(!s.tick(now).to_peer.is_empty());
+
+        // The writer is behind: nothing is taken, for as long as that lasts.
+        queue.lock().unwrap().push_back(delta_picture(2, 16));
+        s.set_backlog(VIDEO_BACKLOG_BYTES);
+        for k in 1..=50 {
+            assert!(s.tick(now + k * 100 * MS).to_peer.is_empty());
+        }
+        assert_eq!(queue.lock().unwrap().len(), 1);
+
+        // It drained: the waiting picture goes at once.
+        s.set_backlog(0);
+        let frames = decrypt_slices(&topic_frames(&s.tick(now + 6000 * MS).to_peer), &key);
+        assert!(frames.iter().any(|f| f.1 == vec![2u8; 16]));
+
+        // One tick cannot add more than about one limit's worth either.
+        for n in 3..=6u8 {
+            queue
+                .lock()
+                .unwrap()
+                .push_back(delta_picture(n, VIDEO_BACKLOG_BYTES * 3 / 4));
+        }
+        s.tick(now + 6010 * MS);
+        assert_eq!(queue.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn every_oversized_picture_stops_the_stream_until_a_keyframe() {
+        let key = media::media_key(&[7u8; 64]);
+        let (mut s, queue) = queued_stream();
+        let mut now = 2030 * MS;
+        let mut tick = |s: &mut ControlSession, p: Picture| {
+            queue.lock().unwrap().push_back(p);
+            now += 20 * MS;
+            s.tick(now)
+        };
+        let dropped = |o: &Output| {
+            o.notices
+                .iter()
+                .any(|n| matches!(n, Notice::FrameTooLarge { .. }))
+        };
+        tick(&mut s, key_picture(1, 16));
+        for n in 0..5u8 {
+            // The third and fifth loss are reported too.
+            assert!(dropped(&tick(&mut s, delta_picture(9, 300_000))));
+            let o = tick(&mut s, delta_picture(40 + n, 16));
+            assert!(o.to_peer.is_empty(), "predicts from the lost picture");
+            let o = tick(&mut s, key_picture(80 + n, 16));
+            let frames = decrypt_slices(&topic_frames(&o.to_peer), &key);
+            assert!(frames.iter().any(|f| f.1 == vec![80 + n; 16]));
+        }
+    }
+
+    #[test]
+    fn changed_parameter_sets_are_sent_again() {
+        let key = media::media_key(&[7u8; 64]);
+        let (mut s, queue) = queued_stream();
+        let first_config = tiny_image().config;
+        let mut other = first_config.clone();
+        other.push(0x55);
+        let mut now = 2030 * MS;
+        let mut send = |s: &mut ControlSession, config: &[u8]| {
+            queue.lock().unwrap().push_back(Picture::new(Image {
+                config: config.to_vec(),
+                video: vec![3; 16],
+            }));
+            now += 20 * MS;
+            decrypt_slices(&topic_frames(&s.tick(now).to_peer), &key)
+                .iter()
+                .any(|f| f.1 == config)
+        };
+        assert!(send(&mut s, &first_config));
+        assert!(!send(&mut s, &first_config), "unchanged: not repeated");
+        assert!(send(&mut s, &other), "a new encoder's sets are delivered");
+        assert!(!send(&mut s, &other));
     }
 
     #[test]
