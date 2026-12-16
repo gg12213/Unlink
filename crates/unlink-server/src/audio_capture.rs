@@ -123,6 +123,34 @@ impl BlockQueue {
     }
 }
 
+/// Keeps the stream to the headset continuous: the official client sends silent blocks while
+/// nothing plays, and Windows delivers no samples at all then.
+#[derive(Default)]
+struct Silence {
+    due: Option<std::time::Instant>,
+}
+
+impl Silence {
+    fn fill(&mut self, block: Option<Vec<u8>>, now: std::time::Instant) -> Option<Vec<u8>> {
+        const BLOCK: std::time::Duration = std::time::Duration::from_millis(10);
+        if block.is_some() {
+            // Real audio arrives in bursts; only a longer gap is silence.
+            self.due = Some(now + 3 * BLOCK);
+            return block;
+        }
+        let due = *self.due.get_or_insert(now);
+        if now < due {
+            return None;
+        }
+        self.due = Some(if now - due > 5 * BLOCK {
+            now + BLOCK
+        } else {
+            due + BLOCK
+        });
+        Some(vec![0; BLOCK_BYTES])
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -147,7 +175,20 @@ impl Capture {
     /// A source of 10 ms blocks for the session.
     pub fn source(&self) -> Box<dyn FnMut() -> Option<Vec<u8>> + Send> {
         let queue = Arc::clone(&self.queue);
-        Box::new(move || lock(&queue).pop_block())
+        let mut silence = Silence::default();
+        let mut heard = false;
+        Box::new(move || {
+            let block = lock(&queue).pop_block();
+            if let (false, Some(b)) = (heard, &block) {
+                if b.chunks_exact(4)
+                    .any(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]]).abs() > 0.001)
+                {
+                    heard = true;
+                    eprintln!("Audio: PC sound detected, sending it to the headset.");
+                }
+            }
+            silence.fill(block, std::time::Instant::now())
+        })
     }
 
     pub fn dropped_blocks(&self) -> u64 {
@@ -480,6 +521,22 @@ mod tests {
         assert!(left.len() > 48_000, "too little audio: {}", left.len());
         assert!(rms > 0.005, "captured silence: {rms}");
         assert!((hz - 440.0).abs() < 25.0, "wrong pitch: {hz}");
+    }
+
+    #[test]
+    fn silence_fills_gaps_at_one_block_per_10_ms_and_not_between_bursts() {
+        use std::time::{Duration, Instant};
+        let t = Instant::now();
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        let mut s = Silence::default();
+        assert_eq!(s.fill(Some(vec![1]), at(0)), Some(vec![1]));
+        assert!(s.fill(None, at(20)).is_none(), "a short gap is left alone");
+        assert_eq!(s.fill(None, at(30)), Some(vec![0; BLOCK_BYTES]));
+        assert!(s.fill(None, at(35)).is_none());
+        assert!(s.fill(None, at(40)).is_some());
+        // After a long stall it does not owe a pile of silence.
+        assert!(s.fill(None, at(5_000)).is_some());
+        assert!(s.fill(None, at(5_001)).is_none());
     }
 
     #[test]

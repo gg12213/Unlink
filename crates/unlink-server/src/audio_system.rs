@@ -114,8 +114,15 @@ fn safe_id(id: &str) -> Result<&str, String> {
 }
 
 /// PowerShell that makes the given endpoints the default output and input (every role), prints
-/// `ready`, waits for its input to close and puts the previous defaults back.
-pub fn windows_script(output: Option<&str>, input: Option<&str>) -> Result<String, String> {
+/// `ready`, keeps them the default until its input closes (other software has been seen moving
+/// the default output to the microphone cable mid-session) and then puts the previous defaults
+/// back. `cable` is the playback end of the microphone cable: never a default worth restoring.
+pub fn windows_script(
+    output: Option<&str>,
+    input: Option<&str>,
+    cable: Option<&str>,
+) -> Result<String, String> {
+    let cable = cable.map(safe_id).transpose()?.unwrap_or("none");
     let mut sets = Vec::new();
     if let Some(id) = output {
         sets.push(format!("$sets += , @(0, '{}')", safe_id(id)?));
@@ -159,36 +166,58 @@ public static class UnlinkAudio {{
 $sets = @()
 {}
 $undo = @()
+$cable = '{}'
 try {{
     foreach ($s in $sets) {{
         foreach ($role in 0, 1, 2) {{
             $before = [UnlinkAudio]::Get($s[0], $role)
-            if ($before) {{ $undo += , @($s[0], $role, $before, $s[1]) }}
+            if ($before -and $before -ne $cable) {{ $undo += , @($s[0], $role, $before, $s[1]) }}
             [UnlinkAudio]::Set($s[1], $role)
         }}
     }}
     [Console]::Out.WriteLine('ready')
     [Console]::Out.Flush()
-    while ($null -ne [Console]::In.ReadLine()) {{ }}
+    # Console.In reads synchronously even when asked not to; the raw stream does not.
+    $stdin = [Console]::OpenStandardInput()
+    $buffer = New-Object byte[] 16
+    $read = $stdin.ReadAsync($buffer, 0, 16)
+    while ($true) {{
+        if ($read.Wait(500)) {{
+            if ($read.Result -eq 0) {{ break }}
+            $read = $stdin.ReadAsync($buffer, 0, 16)
+        }} else {{
+            foreach ($s in $sets) {{
+                foreach ($role in 0, 1, 2) {{
+                    try {{ if ([UnlinkAudio]::Get($s[0], $role) -ne $s[1]) {{ [UnlinkAudio]::Set($s[1], $role) }} }} catch {{ }}
+                }}
+            }}
+        }}
+    }}
 }} finally {{
     foreach ($u in $undo) {{
         # Leave it alone if the user picked another device in the meantime.
-        if ([UnlinkAudio]::Get($u[0], $u[1]) -eq $u[3]) {{ try {{ [UnlinkAudio]::Set($u[2], $u[1]) }} catch {{ }} }}
+        $now = [UnlinkAudio]::Get($u[0], $u[1])
+        if ($now -eq $u[3] -or $now -eq $cable) {{ try {{ [UnlinkAudio]::Set($u[2], $u[1]) }} catch {{ }} }}
     }}
 }}
 "#,
-        sets.join("\n")
+        sets.join("\n"),
+        cable
     ))
 }
 
 #[cfg(windows)]
-fn hold_windows_defaults(output: Option<&str>, input: Option<&str>) -> Result<Held, String> {
+fn hold_windows_defaults(
+    output: Option<&str>,
+    input: Option<&str>,
+    cable: Option<&str>,
+) -> Result<Held, String> {
     use std::os::windows::process::CommandExt as _;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut command = Command::new("powershell.exe");
     command
         .args(["-NoProfile", "-NonInteractive", "-Command"])
-        .arg(windows_script(output, input)?)
+        .arg(windows_script(output, input, cable)?)
         // Its own hidden console: closing ours must not kill it before it has restored.
         .creation_flags(CREATE_NO_WINDOW);
     Held::start(command)
@@ -266,6 +295,7 @@ enum Switch {
     Windows {
         output: Option<String>,
         input: Option<String>,
+        cable: Option<String>,
     },
     Linux {
         microphone: bool,
@@ -370,6 +400,7 @@ impl AudioSetup {
         });
         let mut mic = None;
         let mut input = None;
+        let mut cable = None;
         if microphone {
             match pick_mic(&outputs, &inputs) {
                 Some((play, record)) => match crate::audio_mic::MicOutput::to_device(&play.name) {
@@ -380,6 +411,7 @@ impl AudioSetup {
                         ));
                         mic = Some(m);
                         input = Some(record.id.clone());
+                        cable = Some(play.id.clone());
                     }
                     Err(e) => messages.push(format!("Microphone: off ({e}).")),
                 },
@@ -396,6 +428,7 @@ impl AudioSetup {
             switch: Switch::Windows {
                 output: speaker.map(|s| s.id.clone()),
                 input,
+                cable,
             },
             held: None,
             _devices: None,
@@ -409,9 +442,15 @@ impl AudioSetup {
         }
         self.held = match &self.switch {
             #[cfg(windows)]
-            Switch::Windows { output, input } if output.is_some() || input.is_some() => {
-                Some(hold_windows_defaults(output.as_deref(), input.as_deref())?)
-            }
+            Switch::Windows {
+                output,
+                input,
+                cable,
+            } if output.is_some() || input.is_some() => Some(hold_windows_defaults(
+                output.as_deref(),
+                input.as_deref(),
+                cable.as_deref(),
+            )?),
             Switch::Linux { microphone } => {
                 Some(Held::start(sh(linux_defaults_script(*microphone)))?)
             }
@@ -469,9 +508,11 @@ mod tests {
 
     #[test]
     fn only_endpoint_identifiers_reach_the_script() {
-        assert!(windows_script(Some("wasapi:{0.0.0.00000000}.{8c58af61-7761}"), None).is_ok());
-        assert!(windows_script(Some("x'; Remove-Item y; '"), None).is_err());
-        assert!(windows_script(None, Some("")).is_err());
+        assert!(
+            windows_script(Some("wasapi:{0.0.0.00000000}.{8c58af61-7761}"), None, None).is_ok()
+        );
+        assert!(windows_script(Some("x'; Remove-Item y; '"), None, None).is_err());
+        assert!(windows_script(None, Some(""), None).is_err());
     }
 
     #[test]
@@ -486,21 +527,46 @@ mod tests {
         assert!(!linux_defaults_script(false).contains("set-default-source"));
     }
 
-    /// Runs the real helper, "switching" to the devices that are already the default, so
-    /// nothing audible changes.
+    /// Runs the real helper on this PC: it must take over the default output, take it back when
+    /// something moves it to the microphone cable, and restore the original afterwards. The
+    /// default output changes for a few seconds while this runs.
     #[cfg(windows)]
     #[test]
-    #[ignore = "needs audio devices"]
-    fn the_windows_helper_starts_and_exits() {
+    #[ignore = "changes the default audio device for a few seconds; needs the Steam devices"]
+    fn the_windows_helper_holds_the_default_and_restores_it() {
         use cpal::traits::{DeviceTrait, HostTrait};
         let host = cpal::default_host();
-        let out = host
-            .default_output_device()
-            .unwrap()
-            .id()
-            .unwrap()
-            .to_string();
-        let held = hold_windows_defaults(Some(&out), None).expect("helper becomes ready");
+        let name = || {
+            let d = host.default_output_device().unwrap();
+            d.description().unwrap().name().to_owned()
+        };
+        let id_of = |want: &str| {
+            let mut all = host.output_devices().unwrap();
+            let d = all.find(|d| d.description().unwrap().name() == want);
+            d.unwrap().id().unwrap().to_string()
+        };
+        let speaker = id_of("Speakers (Steam Streaming Speakers)");
+        let cable = id_of("Speakers (Steam Streaming Microphone)");
+        let before = name();
+        let held = hold_windows_defaults(Some(&speaker), None, Some(&cable)).unwrap();
+        let during = name();
+        // Sabotage: a second helper moves the default to the cable, as was seen in the field.
+        let mut thief = Command::new("powershell.exe");
+        let script = windows_script(Some(&cable), None, None).unwrap().replace(
+            "[Console]::Out.WriteLine('ready')",
+            "[Console]::Out.WriteLine('ready'); [Environment]::Exit(0)",
+        );
+        thief.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+        assert!(thief.output().unwrap().status.success());
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let after_sabotage = name();
         drop(held);
+        let after = name();
+        println!(
+            "before: {before}\nconnected: {during}\nafter sabotage: {after_sabotage}\ndisconnected: {after}"
+        );
+        assert_eq!(during, "Speakers (Steam Streaming Speakers)");
+        assert_eq!(after_sabotage, "Speakers (Steam Streaming Speakers)");
+        assert_eq!(after, before);
     }
 }
