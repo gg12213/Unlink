@@ -1,34 +1,25 @@
 //! `unlink doctor` and `unlink setup`: the machine-facing side.
 //!
-//! Valve's WHQL-signed streaming audio packages ship inside `bin\drivers.exe` in the Steam
-//! folder (a self-extracting zip that Windows' `tar.exe` reads; SteamService also knows an
-//! unpacked `drivers\Windows10\x64` layout). That was checked read-only on one Windows 11 PC.
-//! The elevated script (`setup_scripts/install_audio.ps1`) extracts them into an
-//! administrator-only folder, verifies their signatures, stages them with `pnputil` and creates
-//! the root-enumerated device if it does not exist (pnputil alone does not).
-//!
-//! Verification: planning, confirmation and result handling are unit tested against a fake
-//! system. The elevated install and the `vrpathreg` registration have never been run.
+//! `setup` registers the SteamVR driver and points at anything it cannot do itself (VB-CABLE for
+//! the microphone). Verification: planning, confirmation and result handling are unit tested
+//! against a fake system. The `vrpathreg` registration has never been run from here.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::doctor::{self, Facts, STEAM_MIC, STEAM_SPEAKERS};
+use crate::doctor::{self, Facts, VB_CABLE_URL};
 
 /// Everything `doctor` and `setup` do to the machine, so tests can fake it.
 pub trait System {
     /// Raw output of the read-only probe.
     fn probe(&self) -> Result<String, String>;
-    /// Runs the audio package installer elevated and returns its exit code.
-    fn install_audio(&self, packages: &[&str]) -> Result<i32, String>;
     /// Runs `vrpathreg adddriver <dir>` and returns its exit code.
     fn register_driver(&self, vrpathreg: &Path, dir: &Path) -> Result<i32, String>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    InstallAudio(Vec<&'static str>),
     RegisterDriver { vrpathreg: PathBuf, dir: PathBuf },
 }
 
@@ -41,41 +32,10 @@ pub struct Plan {
 
 pub fn plan(facts: &Facts, driver_dir: Option<&Path>) -> Plan {
     let mut plan = Plan::default();
-    let mut packages = Vec::new();
-    let wanted = [
-        (
-            facts.speaker().is_none(),
-            STEAM_SPEAKERS,
-            "SteamStreamingSpeakers",
-        ),
-        (
-            facts.microphone().is_none(),
-            STEAM_MIC,
-            "SteamStreamingMicrophone",
-        ),
-    ];
-    for (missing, device, package) in wanted {
-        if !missing {
-            continue;
-        }
-        if facts.device_present(device) {
-            plan.notes.push(format!(
-                "\"{device}\" is already installed but not working; enable or repair it in Windows (setup will not touch it)."
-            ));
-        } else if facts.steam_audio_packages {
-            packages.push(package);
-        } else if facts.steam.is_some() {
-            plan.notes.push(format!(
-                "\"{device}\" is missing and Steam's driver package was not found; let Steam finish updating, then run setup again."
-            ));
-        } else {
-            plan.notes.push(format!(
-                "\"{device}\" is missing and Steam is not installed; install Steam from store.steampowered.com, then run setup again."
-            ));
-        }
-    }
-    if !packages.is_empty() {
-        plan.actions.push(Action::InstallAudio(packages));
+    if !facts.microphone() {
+        plan.notes.push(format!(
+            "The headset microphone needs VB-CABLE: install it from {VB_CABLE_URL} (free), then restart Windows."
+        ));
     }
     if facts.unlink_drivers.is_empty() {
         match (facts.steamvr.first(), driver_dir) {
@@ -98,17 +58,6 @@ pub fn plan(facts: &Facts, driver_dir: Option<&Path>) -> Plan {
 
 fn describe(action: &Action, out: &mut impl Write) {
     let text = match action {
-        Action::InstallAudio(packages) => {
-            let mut text = String::from(
-                "  - Ask Windows for administrator permission (UAC), then install from your Steam folder:\n",
-            );
-            for p in packages {
-                text.push_str(&format!(
-                    "      {p} (Valve's signed driver: added with pnputil, plus its virtual device)\n"
-                ));
-            }
-            text
-        }
         Action::RegisterDriver { vrpathreg, dir } => format!(
             "  - Register the Unlink driver with SteamVR:\n      \"{}\" adddriver \"{}\"\n      (undo later with: vrpathreg removedriver \"{}\")\n",
             vrpathreg.display(),
@@ -123,20 +72,6 @@ fn confirmed(input: &mut impl BufRead) -> bool {
     let mut line = String::new();
     input.read_line(&mut line).is_ok()
         && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-}
-
-fn explain_install(code: i32) -> &'static str {
-    match code {
-        10 => "Steam or its driver package was not found",
-        11 => "a driver file failed its signature check",
-        12 => "pnputil refused the driver package",
-        13 => "Windows could not create the audio device",
-        14 => "administrator permission was not granted",
-        15 => "this Windows architecture is not supported",
-        16 => "the temporary folder could not be secured",
-        17 => "the driver package could not be extracted",
-        _ => "the installer failed",
-    }
 }
 
 /// Plans, asks, and carries out setup. Returns the process exit code.
@@ -175,15 +110,6 @@ pub fn run_setup(
     let mut failed = !plan.notes.is_empty();
     for action in &plan.actions {
         let outcome = match action {
-            Action::InstallAudio(packages) => match system.install_audio(packages) {
-                Ok(0) => Ok("Audio drivers installed."),
-                Ok(3010) => Ok("Audio drivers installed. Restart Windows to finish."),
-                Ok(code) => Err(format!(
-                    "audio drivers not installed: {} (code {code}).",
-                    explain_install(code)
-                )),
-                Err(e) => Err(format!("could not start the audio installer: {e}")),
-            },
             Action::RegisterDriver { vrpathreg, dir } => {
                 match system.register_driver(vrpathreg, dir) {
                     Ok(0) => Ok("Unlink driver registered. Restart SteamVR if it is open."),
@@ -247,9 +173,6 @@ pub fn find_driver_dir(
 pub struct Windows;
 
 const PROBE: &str = include_str!("setup_scripts/probe.ps1");
-const INSTALL: &str = include_str!("setup_scripts/install_audio.ps1");
-const ROOT_DEVICE: &str = include_str!("setup_scripts/root_device.cs");
-const ELEVATE: &str = include_str!("setup_scripts/elevate.ps1");
 
 fn powershell(script: &str) -> Command {
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
@@ -284,23 +207,6 @@ pub fn encode_command(script: &str) -> String {
     text
 }
 
-/// The elevated script. Only the fixed package names are interpolated.
-pub fn install_script(packages: &[&str]) -> Result<String, String> {
-    let mut names = Vec::new();
-    for p in packages {
-        if !["SteamStreamingSpeakers", "SteamStreamingMicrophone"].contains(p) {
-            return Err("unknown audio package".into());
-        }
-        names.push(format!("'{p}'"));
-    }
-    Ok(format!(
-        "$wanted = @({})\n$rootDeviceSource = @'\n{}\n'@\n{}",
-        names.join(", "),
-        ROOT_DEVICE.replace("\r\n", "\n").trim_end(),
-        INSTALL.replace("\r\n", "\n")
-    ))
-}
-
 impl System for Windows {
     fn probe(&self) -> Result<String, String> {
         let output = powershell(PROBE).output().map_err(|e| e.to_string())?;
@@ -308,17 +214,6 @@ impl System for Windows {
             return Err("PowerShell could not list devices".into());
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-    }
-
-    fn install_audio(&self, packages: &[&str]) -> Result<i32, String> {
-        let script = install_script(packages)?;
-        let status = powershell(ELEVATE)
-            .env("UNLINK_SETUP_SCRIPT", encode_command(&script))
-            .status()
-            .map_err(|e| e.to_string())?;
-        status
-            .code()
-            .ok_or_else(|| "the installer was interrupted".into())
     }
 
     fn register_driver(&self, vrpathreg: &Path, dir: &Path) -> Result<i32, String> {
@@ -388,7 +283,6 @@ mod tests {
 
     struct Fake {
         probe: Result<String, String>,
-        install: i32,
         register: i32,
         calls: RefCell<Vec<String>>,
     }
@@ -397,7 +291,6 @@ mod tests {
         fn new(probe: &str) -> Self {
             Self {
                 probe: Ok(probe.into()),
-                install: 0,
                 register: 0,
                 calls: RefCell::default(),
             }
@@ -407,12 +300,6 @@ mod tests {
     impl System for Fake {
         fn probe(&self) -> Result<String, String> {
             self.probe.clone()
-        }
-        fn install_audio(&self, packages: &[&str]) -> Result<i32, String> {
-            self.calls
-                .borrow_mut()
-                .push(format!("install {}", packages.join("+")));
-            Ok(self.install)
         }
         fn register_driver(&self, _: &Path, dir: &Path) -> Result<i32, String> {
             self.calls
@@ -438,7 +325,7 @@ mod tests {
         )
     }
 
-    const BARE: &str = "steam=S\nsteam_audio_packages=1\nsteamvr=V\ndone";
+    const BARE: &str = "render=CABLE Input (x)\ncapture=CABLE Output (x)\nsteamvr=V\ndone";
 
     #[test]
     fn nothing_runs_without_a_yes() {
@@ -452,17 +339,11 @@ mod tests {
     }
 
     #[test]
-    fn a_yes_installs_both_packages_and_registers() {
+    fn a_yes_registers_the_driver() {
         let fake = Fake::new(BARE);
         let (code, out, err) = go(&fake, Some("D"), "y\n");
         assert_eq!((code, err.as_str()), (0, ""), "{out}");
-        assert_eq!(
-            *fake.calls.borrow(),
-            [
-                "install SteamStreamingSpeakers+SteamStreamingMicrophone",
-                "register D"
-            ]
-        );
+        assert_eq!(*fake.calls.borrow(), ["register D"]);
     }
 
     #[test]
@@ -474,53 +355,22 @@ mod tests {
     }
 
     #[test]
-    fn only_the_missing_package_is_planned() {
-        let facts = doctor::parse(
-            "render=Speakers (Virtual Audio Driver by MTT)\nsteam=S\nsteam_audio_packages=1\nunlink_driver=D\ndone",
-        )
-        .unwrap();
-        assert_eq!(
-            plan(&facts, None).actions,
-            [Action::InstallAudio(vec!["SteamStreamingMicrophone"])]
-        );
-    }
-
-    #[test]
-    fn an_installed_but_broken_device_is_not_reinstalled() {
-        let facts = doctor::parse(
-            "media=Steam Streaming Speakers|CM_PROB_DISABLED\nmedia=Steam Streaming Microphone|CM_PROB_NONE\nsteam=S\nsteam_audio_packages=1\nunlink_driver=D\ndone",
-        )
-        .unwrap();
-        let p = plan(&facts, None);
-        assert!(p.actions.is_empty());
-        assert_eq!(p.notes.len(), 2);
-    }
-
-    #[test]
-    fn without_steam_the_user_is_told_to_install_it() {
+    fn a_missing_cable_and_missing_steamvr_are_explained() {
         let fake = Fake::new("done");
         let (code, out, _) = go(&fake, None, "y\n");
         assert_eq!(code, 1);
-        assert!(out.contains("Steam is not installed") && out.contains("SteamVR was not found"));
+        assert!(out.contains(VB_CABLE_URL) && out.contains("SteamVR was not found"));
         assert!(fake.calls.borrow().is_empty());
     }
 
     #[test]
     fn failures_are_reported_as_failures() {
         let mut fake = Fake::new(BARE);
-        fake.install = 14;
         fake.register = 2;
         let (code, out, err) = go(&fake, Some("D"), "yes\n");
         assert_eq!(code, 1);
-        assert!(err.contains("permission was not granted") && err.contains("vrpathreg failed"));
-        assert!(!out.contains("installed.") && !out.contains("registered."));
-    }
-
-    #[test]
-    fn a_reboot_request_is_passed_on() {
-        let mut fake = Fake::new(BARE);
-        fake.install = 3010;
-        assert!(go(&fake, Some("D"), "y\n").1.contains("Restart Windows"));
+        assert!(err.contains("vrpathreg failed"));
+        assert!(!out.contains("registered."));
     }
 
     #[test]
@@ -538,15 +388,6 @@ mod tests {
         assert_eq!(encode_command("a"), "YQA=");
         assert_eq!(encode_command("ab"), "YQBiAA==");
         assert_eq!(encode_command("abc"), "YQBiAGMA");
-    }
-
-    #[test]
-    fn the_elevated_script_takes_only_known_packages_and_fits_a_command_line() {
-        assert!(install_script(&["x'; calc; '"]).is_err());
-        let script =
-            install_script(&["SteamStreamingSpeakers", "SteamStreamingMicrophone"]).unwrap();
-        let length = encode_command(&script).len();
-        assert!(length < 31_000, "{length}");
     }
 
     #[test]

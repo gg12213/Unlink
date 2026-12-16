@@ -1,27 +1,22 @@
-//! Which PC audio devices the headset uses, and making them the defaults while it is connected.
+//! Which PC audio devices the headset uses.
 //!
-//! Windows: PC audio is captured from a virtual speaker ("Virtual Audio Driver by MTT" if it is
-//! installed, else "Steam Streaming Speakers"), and the headset microphone is played into
-//! "Steam Streaming Microphone" (or VB-Cable). The MTT driver's own microphone cannot be used:
-//! it records a generated tone. Linux: two null sinks and a remapped source are created through
-//! `pactl` (PulseAudio or pipewire-pulse).
+//! The routing follows ALVR's. Windows: the headset plays a WASAPI loopback capture of the default
+//! output device (nothing is switched or installed for it), and the headset microphone is played
+//! into VB-CABLE, whose recording end is made the default microphone while a headset is
+//! connected. Linux: a virtual sink and a virtual source are created through `pactl` (PulseAudio
+//! or pipewire-pulse) and made the defaults while a headset is connected.
 //!
 //! Everything that changes system state is done by a helper process that undoes it when its
 //! standard input closes, so the defaults come back even if this process is killed.
 //!
-//! Verification status: device choice and script text are unit tested. The Windows helper has an
-//! ignored test that runs it without changing anything. The Linux path has never been run.
+//! Verification status: device choice and script text are unit tested, and capture from the
+//! default output has an ignored test. VB-CABLE and the Linux path have not been run.
 
 use std::io::{BufRead as _, BufReader};
 use std::process::{Child, Command, Stdio};
 
-/// Virtual speakers to capture from, best first.
-const SPEAKERS: &[&str] = &["Virtual Audio Driver by MTT", "Steam Streaming Speakers"];
-/// Virtual cables for the microphone: (device we play into, device applications record from).
-const MICS: &[(&str, &str)] = &[
-    ("Steam Streaming Microphone", "Steam Streaming Microphone"),
-    ("CABLE Input", "CABLE Output"),
-];
+/// VB-CABLE's two ends: the device we play into, and the device applications record from.
+const CABLE: (&str, &str) = ("CABLE Input", "CABLE Output");
 
 /// One audio endpoint: its display name and the system's identifier for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,24 +25,15 @@ pub struct Endpoint {
     pub id: String,
 }
 
-/// The best available virtual speaker.
-pub fn pick_speaker(outputs: &[Endpoint]) -> Option<&Endpoint> {
-    SPEAKERS
-        .iter()
-        .find_map(|want| outputs.iter().find(|e| e.name.contains(want)))
-}
-
-/// The best available virtual microphone cable: (playback end, recording end).
+/// VB-CABLE, if both of its ends exist: (playback end, recording end).
 pub fn pick_mic<'a>(
     outputs: &'a [Endpoint],
     inputs: &'a [Endpoint],
 ) -> Option<(&'a Endpoint, &'a Endpoint)> {
-    MICS.iter().find_map(|(play, record)| {
-        Some((
-            outputs.iter().find(|e| e.name.contains(play))?,
-            inputs.iter().find(|e| e.name.contains(record))?,
-        ))
-    })
+    Some((
+        outputs.iter().find(|e| e.name.contains(CABLE.0))?,
+        inputs.iter().find(|e| e.name.contains(CABLE.1))?,
+    ))
 }
 
 /// A helper process holding some system state. Dropping it closes its input, which makes it
@@ -113,23 +99,10 @@ fn safe_id(id: &str) -> Result<&str, String> {
     }
 }
 
-/// PowerShell that makes the given endpoints the default output and input (every role), prints
-/// `ready`, keeps them the default until its input closes (other software has been seen moving
-/// the default output to the microphone cable mid-session) and then puts the previous defaults
-/// back. `cable` is the playback end of the microphone cable: never a default worth restoring.
-pub fn windows_script(
-    output: Option<&str>,
-    input: Option<&str>,
-    cable: Option<&str>,
-) -> Result<String, String> {
-    let cable = cable.map(safe_id).transpose()?.unwrap_or("none");
-    let mut sets = Vec::new();
-    if let Some(id) = output {
-        sets.push(format!("$sets += , @(0, '{}')", safe_id(id)?));
-    }
-    if let Some(id) = input {
-        sets.push(format!("$sets += , @(1, '{}')", safe_id(id)?));
-    }
+/// PowerShell that makes the given recording endpoint the default microphone (every role),
+/// prints `ready`, waits for its input to close and puts the previous defaults back.
+pub fn windows_script(input: &str) -> Result<String, String> {
+    let sets = format!("$sets += , @(1, '{}')", safe_id(input)?);
     Ok(format!(
         r#"$ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
@@ -166,58 +139,36 @@ public static class UnlinkAudio {{
 $sets = @()
 {}
 $undo = @()
-$cable = '{}'
 try {{
     foreach ($s in $sets) {{
         foreach ($role in 0, 1, 2) {{
             $before = [UnlinkAudio]::Get($s[0], $role)
-            if ($before -and $before -ne $cable) {{ $undo += , @($s[0], $role, $before, $s[1]) }}
+            if ($before) {{ $undo += , @($s[0], $role, $before, $s[1]) }}
             [UnlinkAudio]::Set($s[1], $role)
         }}
     }}
     [Console]::Out.WriteLine('ready')
     [Console]::Out.Flush()
-    # Console.In reads synchronously even when asked not to; the raw stream does not.
-    $stdin = [Console]::OpenStandardInput()
-    $buffer = New-Object byte[] 16
-    $read = $stdin.ReadAsync($buffer, 0, 16)
-    while ($true) {{
-        if ($read.Wait(500)) {{
-            if ($read.Result -eq 0) {{ break }}
-            $read = $stdin.ReadAsync($buffer, 0, 16)
-        }} else {{
-            foreach ($s in $sets) {{
-                foreach ($role in 0, 1, 2) {{
-                    try {{ if ([UnlinkAudio]::Get($s[0], $role) -ne $s[1]) {{ [UnlinkAudio]::Set($s[1], $role) }} }} catch {{ }}
-                }}
-            }}
-        }}
-    }}
+    while ($null -ne [Console]::In.ReadLine()) {{ }}
 }} finally {{
     foreach ($u in $undo) {{
         # Leave it alone if the user picked another device in the meantime.
-        $now = [UnlinkAudio]::Get($u[0], $u[1])
-        if ($now -eq $u[3] -or $now -eq $cable) {{ try {{ [UnlinkAudio]::Set($u[2], $u[1]) }} catch {{ }} }}
+        if ([UnlinkAudio]::Get($u[0], $u[1]) -eq $u[3]) {{ try {{ [UnlinkAudio]::Set($u[2], $u[1]) }} catch {{ }} }}
     }}
 }}
 "#,
-        sets.join("\n"),
-        cable
+        sets
     ))
 }
 
 #[cfg(windows)]
-fn hold_windows_defaults(
-    output: Option<&str>,
-    input: Option<&str>,
-    cable: Option<&str>,
-) -> Result<Held, String> {
+fn hold_windows_microphone(input: &str) -> Result<Held, String> {
     use std::os::windows::process::CommandExt as _;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut command = Command::new("powershell.exe");
     command
         .args(["-NoProfile", "-NonInteractive", "-Command"])
-        .arg(windows_script(output, input, cable)?)
+        .arg(windows_script(input)?)
         // Its own hidden console: closing ours must not kill it before it has restored.
         .creation_flags(CREATE_NO_WINDOW);
     Held::start(command)
@@ -293,9 +244,7 @@ pub struct AudioSetup {
 enum Switch {
     #[cfg_attr(not(windows), allow(dead_code))]
     Windows {
-        output: Option<String>,
         input: Option<String>,
-        cable: Option<String>,
     },
     Linux {
         microphone: bool,
@@ -304,11 +253,11 @@ enum Switch {
 
 impl AudioSetup {
     /// Opens the devices. Nothing is made the default yet; see [`Self::connected`].
-    pub fn start(microphone: bool, pc_speakers: bool) -> Result<Self, String> {
+    pub fn start(microphone: bool) -> Result<Self, String> {
         if cfg!(target_os = "linux") {
             Self::start_linux(microphone)
         } else {
-            Self::start_windows(microphone, pc_speakers)
+            Self::start_windows(microphone)
         }
     }
 
@@ -358,12 +307,12 @@ impl AudioSetup {
     }
 
     #[cfg(not(windows))]
-    fn start_windows(_microphone: bool, _pc_speakers: bool) -> Result<Self, String> {
+    fn start_windows(_microphone: bool) -> Result<Self, String> {
         Err("PC audio is supported on Windows and Linux".into())
     }
 
     #[cfg(windows)]
-    fn start_windows(microphone: bool, pc_speakers: bool) -> Result<Self, String> {
+    fn start_windows(microphone: bool) -> Result<Self, String> {
         use cpal::traits::{DeviceTrait, HostTrait};
         let host = cpal::default_host();
         let list = |devices: Result<Vec<cpal::Device>, String>| -> Result<Vec<Endpoint>, String> {
@@ -380,27 +329,16 @@ impl AudioSetup {
         let err = |e: cpal::Error| format!("cannot list audio devices: {e}");
         let outputs = list(host.output_devices().map(|d| d.collect()).map_err(err))?;
         let inputs = list(host.input_devices().map(|d| d.collect()).map_err(err))?;
-        let mut messages = Vec::new();
-        let speaker = if pc_speakers {
-            None
-        } else {
-            pick_speaker(&outputs)
-        };
-        let capture = crate::audio_capture::Capture::start_on(speaker.map(|s| s.name.as_str()))?;
-        messages.push(match speaker {
-            Some(s) => format!(
-                "Audio: PC sound goes to the headset through \"{}\" while it is connected.",
-                s.name
-            ),
-            None if pc_speakers => {
-                "Audio: the headset plays what your default output device plays.".to_owned()
-            }
-            None => "Audio: no virtual speaker found, so the headset plays what your default output device plays."
-                .to_owned(),
-        });
+        let capture = crate::audio_capture::Capture::start_on(None)?;
+        let playing = host
+            .default_output_device()
+            .and_then(|d| Some(d.description().ok()?.name().to_owned()));
+        let mut messages = vec![match playing {
+            Some(name) => format!("Audio: the headset plays what \"{name}\" plays."),
+            None => "Audio: the headset plays what your default output device plays.".to_owned(),
+        }];
         let mut mic = None;
         let mut input = None;
-        let mut cable = None;
         if microphone {
             match pick_mic(&outputs, &inputs) {
                 Some((play, record)) => match crate::audio_mic::MicOutput::to_device(&play.name) {
@@ -411,12 +349,11 @@ impl AudioSetup {
                         ));
                         mic = Some(m);
                         input = Some(record.id.clone());
-                        cable = Some(play.id.clone());
                     }
                     Err(e) => messages.push(format!("Microphone: off ({e}).")),
                 },
                 None => messages.push(
-                    "Microphone: off (needs \"Steam Streaming Microphone\" or VB-Cable)."
+                    "Microphone: off. It needs VB-CABLE (free, from https://vb-audio.com/Cable/); install it and start Unlink again."
                         .to_owned(),
                 ),
             }
@@ -425,11 +362,7 @@ impl AudioSetup {
             capture,
             mic,
             messages,
-            switch: Switch::Windows {
-                output: speaker.map(|s| s.id.clone()),
-                input,
-                cable,
-            },
+            switch: Switch::Windows { input },
             held: None,
             _devices: None,
         })
@@ -442,15 +375,7 @@ impl AudioSetup {
         }
         self.held = match &self.switch {
             #[cfg(windows)]
-            Switch::Windows {
-                output,
-                input,
-                cable,
-            } if output.is_some() || input.is_some() => Some(hold_windows_defaults(
-                output.as_deref(),
-                input.as_deref(),
-                cable.as_deref(),
-            )?),
+            Switch::Windows { input: Some(input) } => Some(hold_windows_microphone(input)?),
             Switch::Linux { microphone } => {
                 Some(Held::start(sh(linux_defaults_script(*microphone)))?)
             }
@@ -486,33 +411,19 @@ mod tests {
     }
 
     #[test]
-    fn the_mtt_speaker_wins_then_steam_then_nothing() {
-        let both = ends(&[
-            "Speakers (Steam Streaming Speakers)",
-            "Speakers (Virtual Audio Driver by MTT)",
-        ]);
-        assert!(pick_speaker(&both).unwrap().name.contains("MTT"));
-        assert!(pick_speaker(&both[..1]).unwrap().name.contains("Steam"));
-        assert!(pick_speaker(&ends(&["Headphones (Some Card)"])).is_none());
-    }
-
-    #[test]
-    fn a_microphone_needs_both_ends_of_a_cable_and_never_uses_the_mtt_mic() {
-        let out = ends(&["Speakers (Steam Streaming Microphone)"]);
-        let input = ends(&["Microphone (Steam Streaming Microphone)"]);
+    fn a_microphone_needs_both_ends_of_vb_cable() {
+        let out = ends(&["CABLE Input (VB-Audio Virtual Cable)"]);
+        let input = ends(&["CABLE Output (VB-Audio Virtual Cable)"]);
         assert!(pick_mic(&out, &input).is_some());
         assert!(pick_mic(&out, &[]).is_none());
-        let mtt = ends(&["Microphone (Virtual Mic Driver by MTT)"]);
-        assert!(pick_mic(&out, &mtt).is_none());
+        assert!(pick_mic(&ends(&["Speakers (Some Card)"]), &input).is_none());
     }
 
     #[test]
     fn only_endpoint_identifiers_reach_the_script() {
-        assert!(
-            windows_script(Some("wasapi:{0.0.0.00000000}.{8c58af61-7761}"), None, None).is_ok()
-        );
-        assert!(windows_script(Some("x'; Remove-Item y; '"), None, None).is_err());
-        assert!(windows_script(None, Some(""), None).is_err());
+        assert!(windows_script("wasapi:{0.0.1.00000000}.{8c58af61-7761}").is_ok());
+        assert!(windows_script("x'; Remove-Item y; '").is_err());
+        assert!(windows_script("").is_err());
     }
 
     #[test]
@@ -527,16 +438,14 @@ mod tests {
         assert!(!linux_defaults_script(false).contains("set-default-source"));
     }
 
-    /// The whole playback path up to the network on this PC: take over the defaults as a session
-    /// does, play a tone like an ordinary app (to whatever the default output is) and check that
+    /// The whole playback path up to the network on this PC: play a tone like an ordinary app (to whatever the default output is) and check that
     /// the session's audio source yields it.
     #[cfg(windows)]
     #[test]
-    #[ignore = "changes the default audio device and plays a tone; needs the Steam devices"]
+    #[ignore = "plays a quiet tone on the default output device"]
     fn sound_played_by_an_ordinary_app_reaches_the_session_source() {
-        let mut setup = AudioSetup::start(true, false).unwrap();
+        let setup = AudioSetup::start(false).unwrap();
         println!("{}", setup.messages.join("\n"));
-        setup.connected().unwrap();
         let path = std::env::temp_dir().join("unlink-test-tone.wav");
         let frames = 48_000u32 * 4;
         let mut wav = Vec::new();
@@ -550,7 +459,7 @@ mod tests {
         wav.extend((frames * 2).to_le_bytes());
         for i in 0..frames {
             let t = i as f32 / 48_000.0;
-            let v = 0.3 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+            let v = 0.03 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
             wav.extend(((v * 32767.0) as i16).to_le_bytes());
         }
         std::fs::write(&path, wav).unwrap();
@@ -579,54 +488,10 @@ mod tests {
         }
         let _ = player.wait();
         let _ = std::fs::remove_file(&path);
-        setup.disconnected();
         println!("{blocks} blocks in 7 s, {loud} with sound, peak {peak:.3}");
         assert!(
             loud > 200,
             "a 4 s tone should give about 400 blocks with sound"
         );
-    }
-
-    /// Runs the real helper on this PC: it must take over the default output, take it back when
-    /// something moves it to the microphone cable, and restore the original afterwards. The
-    /// default output changes for a few seconds while this runs.
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "changes the default audio device for a few seconds; needs the Steam devices"]
-    fn the_windows_helper_holds_the_default_and_restores_it() {
-        use cpal::traits::{DeviceTrait, HostTrait};
-        let host = cpal::default_host();
-        let name = || {
-            let d = host.default_output_device().unwrap();
-            d.description().unwrap().name().to_owned()
-        };
-        let id_of = |want: &str| {
-            let mut all = host.output_devices().unwrap();
-            let d = all.find(|d| d.description().unwrap().name() == want);
-            d.unwrap().id().unwrap().to_string()
-        };
-        let speaker = id_of("Speakers (Steam Streaming Speakers)");
-        let cable = id_of("Speakers (Steam Streaming Microphone)");
-        let before = name();
-        let held = hold_windows_defaults(Some(&speaker), None, Some(&cable)).unwrap();
-        let during = name();
-        // Sabotage: a second helper moves the default to the cable, as was seen in the field.
-        let mut thief = Command::new("powershell.exe");
-        let script = windows_script(Some(&cable), None, None).unwrap().replace(
-            "[Console]::Out.WriteLine('ready')",
-            "[Console]::Out.WriteLine('ready'); [Environment]::Exit(0)",
-        );
-        thief.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
-        assert!(thief.output().unwrap().status.success());
-        std::thread::sleep(std::time::Duration::from_secs(3));
-        let after_sabotage = name();
-        drop(held);
-        let after = name();
-        println!(
-            "before: {before}\nconnected: {during}\nafter sabotage: {after_sabotage}\ndisconnected: {after}"
-        );
-        assert_eq!(during, "Speakers (Steam Streaming Speakers)");
-        assert_eq!(after_sabotage, "Speakers (Steam Streaming Speakers)");
-        assert_eq!(after, before);
     }
 }

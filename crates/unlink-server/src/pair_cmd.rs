@@ -325,7 +325,7 @@ fn serve_all(mode: Mode, opts: &SessionArgs, out: &mut impl Write) -> Result<u8,
     let _ = out.flush();
 
     let audio = if opts.audio {
-        match crate::audio_system::AudioSetup::start(!opts.no_mic, opts.pc_speakers) {
+        match crate::audio_system::AudioSetup::start(!opts.no_mic) {
             Ok(a) => {
                 for line in &a.messages {
                     let _ = writeln!(out, "{line}");

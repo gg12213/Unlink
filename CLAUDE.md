@@ -93,10 +93,7 @@ Milestone 19 (in progress): the C++ SteamVR driver skeleton in `driver/` (`drive
 
 ## Release requirements (before v1.0)
 
-- **Steam audio drivers pre-flight.** `--audio` on Windows uses "Steam Streaming Speakers" and
-  "Steam Streaming Microphone", which Windows only has after the user has run Steam Link, Remote
-  Play or SteamVR. Before v1.0 add a setup step that (1) checks both devices are registered and
-  (2) if either is missing, finds Valve's signed driver packages in the user's Steam installation
-  (zipped inside `Steam\bin\drivers.exe` on the one PC checked) and installs them with `pnputil /add-driver ...
-  /install` under UAC elevation, or tells the user what to do if Steam is not installed. Do not
-  ship v1.0 without it.
+- **VB-CABLE for the microphone.** Audio follows ALVR's routing: PC sound is a WASAPI loopback of
+  the default output device (nothing to install), and the headset microphone needs VB-CABLE. The
+  v1.0 installer must detect VB-CABLE and walk the user through installing it (bundling it needs
+  VB-Audio's permission). Do not use Steam's streaming audio devices.

@@ -3,8 +3,8 @@
 //!
 //! The conversion (channel mix, resampling to 48 kHz, block queue) is plain code with unit
 //! tests. Capturing is WASAPI loopback through `cpal` on Windows and a `parec` child process on
-//! Linux (never run). Status: an ignored test captured a tone from a virtual speaker on one
-//! Windows PC; whether captured audio sounds right on a headset is unverified.
+//! Linux (never run). Status: an ignored test captured a tone from the default output on one
+//! Windows PC (see `audio_system`); whether captured audio sounds right on a headset is unverified.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -462,65 +462,6 @@ mod tests {
         assert!(!c.description().is_empty());
         std::thread::sleep(std::time::Duration::from_millis(300));
         drop(c);
-    }
-
-    /// Plays a quiet tone into a virtual speaker (nobody hears it) and checks it is captured.
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "needs the Steam Streaming Speakers device"]
-    fn a_tone_played_into_the_virtual_speaker_is_captured() {
-        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-        let name = "Speakers (Steam Streaming Speakers)";
-        let capture = Capture::start_on(Some(name)).unwrap();
-        let device = cpal::default_host()
-            .output_devices()
-            .unwrap()
-            .find(|d| d.description().is_ok_and(|i| i.name() == name))
-            .unwrap();
-        let config: cpal::StreamConfig = device.default_output_config().unwrap().into();
-        let (channels, rate) = (usize::from(config.channels), config.sample_rate as f32);
-        let mut n = 0u64;
-        let stream = device
-            .build_output_stream(
-                config,
-                move |out: &mut [f32], _: &_| {
-                    for frame in out.chunks_mut(channels) {
-                        frame.fill(0.2 * (n as f32 * 440.0 * std::f32::consts::TAU / rate).sin());
-                        n += 1;
-                    }
-                },
-                |_| {},
-                None,
-            )
-            .unwrap();
-        stream.play().unwrap();
-        let mut source = capture.source();
-        let mut left = Vec::new();
-        let start = std::time::Instant::now();
-        while start.elapsed().as_millis() < 2_500 {
-            while let Some(b) = source() {
-                left.extend(
-                    b.chunks_exact(8)
-                        .map(|f| f32::from_le_bytes([f[0], f[1], f[2], f[3]])),
-                );
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        drop(stream);
-        let tail = &left[left.len().saturating_sub(48_000)..];
-        let rms = (tail.iter().map(|v| v * v).sum::<f32>() / tail.len() as f32).sqrt();
-        let crossings = tail
-            .windows(2)
-            .filter(|w| w[0] < 0.0 && w[1] >= 0.0)
-            .count();
-        let hz = crossings as f32 * 48_000.0 / tail.len() as f32;
-        println!(
-            "captured {} frames, rms {rms:.3}, about {hz:.0} Hz",
-            left.len()
-        );
-        assert!(left.len() > 48_000, "too little audio: {}", left.len());
-        assert!(rms > 0.005, "captured silence: {rms}");
-        assert!((hz - 440.0).abs() < 25.0, "wrong pitch: {hz}");
     }
 
     #[test]

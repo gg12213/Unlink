@@ -1,7 +1,7 @@
 //! The headset microphone, played into a PC audio device that applications can record from.
 //!
 //! The headset sends 48 kHz mono signed 16-bit buffers on the audio topic. On Windows they are
-//! rendered into the playback side of a virtual cable ("Steam Streaming Microphone"), whose
+//! rendered into the playback side of a virtual cable (VB-CABLE), whose
 //! recording side is the microphone applications see; on Linux they are piped to `pacat` (see
 //! `audio_system`). The jitter buffer is plain code with unit tests; the Windows device path is
 //! covered by an ignored test that needs that device. Linux has not been run.
@@ -15,6 +15,12 @@ const PREBUFFER: usize = 1_920;
 /// Most audio kept waiting (200 ms); past this the oldest is dropped down to `KEEP`.
 const MAX: usize = 9_600;
 const KEEP: usize = 2_880;
+/// The fill level playback steers towards (60 ms), and the most it speeds up or slows down to
+/// get there. The headset's clock and the sound card's never agree exactly.
+const TARGET: usize = 2_880;
+const MAX_DRIFT: f64 = 0.005;
+/// Length of the fade in after silence and the fade out into it (2 ms): no clicks.
+const FADE: f32 = 1.0 / 96.0;
 
 /// Mono samples between the network and the audio device, resampled on the way out.
 #[derive(Debug)]
@@ -23,6 +29,8 @@ pub struct JitterBuffer {
     playing: bool,
     step: f64,
     pos: f64,
+    gain: f32,
+    last: f32,
 }
 
 impl JitterBuffer {
@@ -32,6 +40,8 @@ impl JitterBuffer {
             playing: false,
             step: f64::from(RATE) / f64::from(device_rate.max(1)),
             pos: 0.0,
+            gain: 0.0,
+            last: 0.0,
         }
     }
 
@@ -44,6 +54,7 @@ impl JitterBuffer {
         );
         if self.samples.len() > MAX {
             self.samples.drain(..self.samples.len() - KEEP);
+            self.gain = 0.0; // fade in over the cut
         }
     }
 
@@ -53,18 +64,24 @@ impl JitterBuffer {
         if !self.playing && self.samples.len() >= PREBUFFER {
             self.playing = true;
         }
+        let error = (self.samples.len() as f64 - TARGET as f64) / TARGET as f64;
+        let step = self.step * (1.0 + (error * MAX_DRIFT).clamp(-MAX_DRIFT, MAX_DRIFT));
         for frame in out.chunks_mut(channels.max(1)) {
             let value = if self.playing && self.samples.len() >= 2 {
                 let (a, b) = (self.samples[0], self.samples[1]);
                 let v = a + (b - a) * self.pos as f32;
-                self.pos += self.step;
+                self.pos += step;
                 let used = (self.pos.floor() as usize).min(self.samples.len());
                 self.samples.drain(..used);
                 self.pos -= used as f64;
-                v
+                self.gain = (self.gain + FADE).min(1.0);
+                self.last = v * self.gain;
+                self.last
             } else {
                 self.playing = false;
-                0.0
+                self.gain = 0.0;
+                self.last -= self.last.signum() * self.last.abs().min(FADE);
+                self.last
             };
             frame.fill(value);
         }
@@ -257,15 +274,40 @@ mod tests {
         j.fill(&mut out, 2);
         assert_eq!(out, [0.0; 8]);
         j.push_i16(&pcm(1, 16_384));
+        let mut out = [1.0f32; 400];
         j.fill(&mut out, 2);
-        assert_eq!(out, [0.5; 8]);
+        assert!(out[0] > 0.0 && out[0] < 0.02, "starts with a fade in");
+        assert!((out[399] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn running_dry_fades_out_instead_of_clicking() {
+        let mut j = JitterBuffer::new(48_000);
+        j.push_i16(&pcm(PREBUFFER, 16_384));
+        let mut out = vec![0.0f32; PREBUFFER + 200];
+        j.fill(&mut out, 1);
+        assert!(out.windows(2).all(|w| (w[1] - w[0]).abs() <= FADE + 1e-6));
+        assert_eq!(out.last(), Some(&0.0));
+    }
+
+    #[test]
+    fn playback_speeds_up_when_full_and_slows_down_when_low() {
+        let used = |start: usize| {
+            let mut j = JitterBuffer::new(48_000);
+            j.playing = true;
+            j.push_i16(&pcm(start, 100));
+            j.fill(&mut vec![0.0f32; 1_000], 1);
+            start - j.samples.len()
+        };
+        assert!(used(TARGET * 2) > 1_000);
+        assert!(used(TARGET / 2) < 1_000);
     }
 
     #[test]
     fn running_dry_waits_for_the_prebuffer_again() {
         let mut j = JitterBuffer::new(48_000);
         j.push_i16(&pcm(PREBUFFER, 16_384));
-        let mut out = vec![0.0f32; PREBUFFER + 10];
+        let mut out = vec![0.0f32; PREBUFFER + 200];
         j.fill(&mut out, 1);
         assert_eq!(out.last(), Some(&0.0));
         j.push_i16(&pcm(100, 16_384));
@@ -287,25 +329,25 @@ mod tests {
         j.push_i16(&pcm(4_000, 8_192));
         let mut out = vec![0.0f32; 1_000];
         j.fill(&mut out, 1);
-        assert_eq!(j.samples.len(), 2_000);
-        assert!(out.iter().all(|v| (*v - 0.25).abs() < 1e-6));
+        assert!(j.samples.len().abs_diff(2_000) <= 15);
+        assert!(out[200..].iter().all(|v| (*v - 0.25).abs() < 1e-6));
     }
 
     /// Plays a tone into the virtual cable and records it from the other end, the way an
     /// application would.
     #[cfg(windows)]
     #[test]
-    #[ignore = "needs the Steam Streaming Microphone device"]
+    #[ignore = "needs VB-CABLE"]
     fn a_tone_comes_out_of_the_virtual_microphone() {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-        let mic = MicOutput::to_device("Speakers (Steam Streaming Microphone)").unwrap();
+        let mic = MicOutput::to_device("CABLE Input (VB-Audio Virtual Cable)").unwrap();
         let mut sink = mic.sink();
         let device = cpal::default_host()
             .input_devices()
             .unwrap()
             .find(|d| {
                 d.description()
-                    .is_ok_and(|i| i.name() == "Microphone (Steam Streaming Microphone)")
+                    .is_ok_and(|i| i.name() == "CABLE Output (VB-Audio Virtual Cable)")
             })
             .unwrap();
         let supported = device.default_input_config().unwrap();

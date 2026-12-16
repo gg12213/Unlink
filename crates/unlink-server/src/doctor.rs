@@ -14,19 +14,13 @@ pub struct Facts {
     pub render: Vec<String>,
     /// Names of working recording endpoints.
     pub capture: Vec<String>,
-    /// Present sound devices with their Plug and Play problem code.
-    pub media: Vec<(String, String)>,
-    pub steam: Option<PathBuf>,
-    pub steam_audio_packages: bool,
     /// SteamVR runtime folders that contain `vrpathreg.exe`.
     pub steamvr: Vec<PathBuf>,
     /// Registered driver folders whose manifest is named `unlink`.
     pub unlink_drivers: Vec<PathBuf>,
 }
 
-pub const MTT: &str = "Virtual Audio Driver by MTT";
-pub const STEAM_SPEAKERS: &str = "Steam Streaming Speakers";
-pub const STEAM_MIC: &str = "Steam Streaming Microphone";
+pub const VB_CABLE_URL: &str = "https://vb-audio.com/Cable/";
 
 /// Parses the probe's `key=value` lines. Output without the final `done` is incomplete and
 /// rejected, so a probe that died halfway is never reported as "everything is missing".
@@ -43,12 +37,6 @@ pub fn parse(output: &str) -> Result<Facts, String> {
         match key {
             "render" => facts.render.push(value.into()),
             "capture" => facts.capture.push(value.into()),
-            "media" => {
-                let (name, problem) = value.rsplit_once('|').unwrap_or((value, ""));
-                facts.media.push((name.into(), problem.into()));
-            }
-            "steam" => facts.steam = Some(value.into()),
-            "steam_audio_packages" => facts.steam_audio_packages = value == "1",
             "steamvr" => facts.steamvr.push(value.into()),
             "unlink_driver" => facts.unlink_drivers.push(value.into()),
             _ => {}
@@ -62,35 +50,10 @@ pub fn parse(output: &str) -> Result<Facts, String> {
 }
 
 impl Facts {
-    pub fn speaker(&self) -> Option<&'static str> {
-        [MTT, STEAM_SPEAKERS]
-            .into_iter()
-            .find(|name| self.render.iter().any(|e| e.contains(name)))
-    }
-
-    /// A microphone cable needs both a playback end and a recording end.
-    pub fn microphone(&self) -> Option<&'static str> {
+    /// VB-CABLE needs both its playback end and its recording end.
+    pub fn microphone(&self) -> bool {
         let has = |list: &[String], name: &str| list.iter().any(|e| e.contains(name));
-        if has(&self.render, STEAM_MIC) && has(&self.capture, STEAM_MIC) {
-            Some(STEAM_MIC)
-        } else if has(&self.render, "CABLE Input") && has(&self.capture, "CABLE Output") {
-            Some("VB-Cable")
-        } else {
-            None
-        }
-    }
-
-    /// The problem code of a present device with this name, if it has one.
-    pub fn problem(&self, name: &str) -> Option<&str> {
-        self.media
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, p)| p.as_str())
-            .filter(|p| !p.is_empty() && *p != "CM_PROB_NONE" && *p != "0")
-    }
-
-    pub fn device_present(&self, name: &str) -> bool {
-        self.media.iter().any(|(n, _)| n == name)
+        has(&self.render, "CABLE Input") && has(&self.capture, "CABLE Output")
     }
 }
 
@@ -118,43 +81,23 @@ fn fail(text: impl Into<String>, fix: impl Into<String>) -> Check {
     }
 }
 
-fn audio_fix(facts: &Facts, device: &str) -> String {
-    if let Some(problem) = facts.problem(device) {
-        format!("Windows reports {problem} for \"{device}\"; check it in Device Manager.")
-    } else if facts.device_present(device) {
-        format!("\"{device}\" is installed; enable it in Windows sound settings.")
-    } else if facts.steam_audio_packages {
-        "run `unlink setup` to install it from your Steam folder.".into()
-    } else if facts.steam.is_some() {
-        "let Steam finish updating (its audio driver package is missing), then run `unlink setup`."
-            .into()
-    } else {
-        "install Steam (store.steampowered.com), then run `unlink setup`.".into()
-    }
-}
-
 /// The Windows checks, in the order they are printed.
 pub fn checks(facts: &Facts) -> Vec<Check> {
-    let mut speaker = match facts.speaker() {
-        Some(name) => pass(format!("Headset speaker: {name}")),
-        None => fail(
-            "Headset speaker: no working virtual speaker",
-            audio_fix(facts, STEAM_SPEAKERS),
-        ),
+    let speaker = if facts.render.is_empty() {
+        fail(
+            "Headset sound: Windows has no working output device",
+            "plug in or enable any speakers, headphones or monitor audio.",
+        )
+    } else {
+        pass("Headset sound: captured from your default output device")
     };
-    if facts.speaker() != Some(MTT)
-        && let Some(problem) = facts.problem(MTT)
-    {
-        speaker.text.push_str(&format!(
-            "\n     (\"{MTT}\" is installed, but Windows will not start it: {problem})"
-        ));
-    }
-    let microphone = match facts.microphone() {
-        Some(name) => pass(format!("Headset microphone: {name}")),
-        None => fail(
-            "Headset microphone: no working virtual microphone",
-            audio_fix(facts, STEAM_MIC),
-        ),
+    let microphone = if facts.microphone() {
+        pass("Headset microphone: VB-CABLE")
+    } else {
+        fail(
+            "Headset microphone: VB-CABLE is not installed",
+            format!("install it from {VB_CABLE_URL} (free), then restart Windows."),
+        )
     };
     let steamvr = if facts.steamvr.is_empty() {
         fail(
@@ -215,11 +158,10 @@ pub fn report(checks: &[Check], out: &mut impl Write) -> u8 {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) const READY: &str = "render=Speakers (Steam Streaming Speakers)\n\
-        render=Speakers (Steam Streaming Microphone)\n\
-        capture=Microphone (Steam Streaming Microphone)\n\
-        media=Steam Streaming Speakers|CM_PROB_NONE\n\
-        steam=S\nsteam_audio_packages=1\nsteamvr=V\nunlink_driver=D\ndone\n";
+    pub(crate) const READY: &str = "render=Speakers (Some Card)\n\
+        render=CABLE Input (VB-Audio Virtual Cable)\n\
+        capture=CABLE Output (VB-Audio Virtual Cable)\n\
+        steamvr=V\nunlink_driver=D\ndone\n";
 
     fn facts(text: &str) -> Facts {
         parse(text).unwrap()
@@ -237,46 +179,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_blocked_mtt_driver_is_not_a_speaker_and_is_named() {
-        let f = facts(
-            "media=Virtual Audio Driver by MTT|CM_PROB_UNSIGNED_DRIVER\nsteam=S\nsteam_audio_packages=1\ndone",
-        );
-        assert_eq!(f.speaker(), None);
-        let c = checks(&f);
-        assert!(!c[0].ok && c[0].text.contains("CM_PROB_UNSIGNED_DRIVER"));
-        assert!(c[0].fix.contains("unlink setup"));
-    }
-
-    #[test]
-    fn mtt_is_preferred_when_it_works() {
-        let f = facts(
-            "render=Speakers (Steam Streaming Speakers)\nrender=Speakers (Virtual Audio Driver by MTT)\ndone",
-        );
-        assert_eq!(f.speaker(), Some(MTT));
-    }
-
-    #[test]
-    fn a_microphone_needs_both_ends() {
-        assert_eq!(
-            facts("render=Speakers (Steam Streaming Microphone)\ndone").microphone(),
-            None
-        );
-        assert_eq!(
-            facts("render=CABLE Input (x)\ncapture=CABLE Output (x)\ndone").microphone(),
-            Some("VB-Cable")
-        );
-    }
-
-    #[test]
-    fn fixes_depend_on_why_the_device_is_missing() {
-        let fix = |text: &str| checks(&facts(text))[0].fix.clone();
-        assert!(fix("done").contains("install Steam"));
-        assert!(fix("steam=S\ndone").contains("finish updating"));
-        assert!(fix("media=Steam Streaming Speakers|CM_PROB_NONE\ndone").contains("enable it"));
-        assert!(
-            fix("media=Steam Streaming Speakers|CM_PROB_DISABLED\ndone")
-                .contains("CM_PROB_DISABLED")
-        );
+    fn a_microphone_needs_both_ends_of_vb_cable() {
+        assert!(!facts("render=CABLE Input (x)\ndone").microphone());
+        assert!(facts("render=CABLE Input (x)\ncapture=CABLE Output (x)\ndone").microphone());
+        let c = checks(&facts("render=Speakers\ndone"));
+        assert!(c[0].ok && !c[1].ok && c[1].fix.contains(VB_CABLE_URL));
     }
 
     #[test]
