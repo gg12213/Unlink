@@ -41,6 +41,16 @@ fn execute(
         Command::Run { session } => crate::pair_cmd::run(session, out, err),
         Command::Status => status(open, out, err),
         Command::Forget => forget(open, out, err),
+        Command::Doctor => {
+            let stored = open()
+                .and_then(|s| s.load())
+                .map(|r| r.is_some())
+                .map_err(|e| e.to_string());
+            crate::setup::doctor_command(stored, out, err)
+        }
+        Command::Setup { driver_dir } => {
+            crate::setup::setup_command(driver_dir.as_deref(), out, err)
+        }
         Command::Advertise {
             address,
             port,
@@ -63,6 +73,8 @@ fn execute(
                 | Command::Run { .. }
                 | Command::Status
                 | Command::Forget
+                | Command::Doctor
+                | Command::Setup { .. }
                 | Command::InspectFrames { .. }
                 | Command::Advertise { .. } => {
                     unreachable!("handled above")

@@ -120,6 +120,16 @@ pub enum Command {
         #[command(flatten)]
         session: SessionArgs,
     },
+    /// Check that this PC has what Unlink needs (audio devices, SteamVR, the driver, a pairing).
+    /// Changes nothing.
+    Doctor,
+    /// Install what `doctor` found missing (Windows). Shows the plan and asks first.
+    Setup {
+        /// Folder of the Unlink SteamVR driver to register (contains driver.vrdrivermanifest).
+        /// Default: an `unlink` folder shipped next to this program.
+        #[arg(long)]
+        driver_dir: Option<std::path::PathBuf>,
+    },
     /// Advertise this PC to headsets over mDNS until interrupted (diagnostic).
     /// Only advertises: nothing accepts connections yet, so a headset that selects it will fail.
     Advertise {

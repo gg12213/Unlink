@@ -14,6 +14,7 @@ pub mod console;
 pub mod control_session;
 pub mod correlator;
 pub mod discovery;
+pub mod doctor;
 pub mod driver_feed;
 pub mod driver_link_io;
 pub mod encoder;
@@ -25,6 +26,7 @@ pub mod mdns_io;
 pub mod pair_cmd;
 pub mod pairing_driver;
 pub mod pairing_machine;
+pub mod setup;
 pub mod supervisor;
 pub mod trust;
 
