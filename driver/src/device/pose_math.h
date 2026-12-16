@@ -135,6 +135,53 @@ public:
     }
 
 private:
+public:
+    // The headset timestamp that belongs to `orientation`: that of the recent sample closest to
+    // it in rotation, and among equally close ones (a still head) the one received closest to
+    // `expected_ns`. Returns false if there is no valid sample in the last 250 ms.
+    bool time_of(const float orientation[4], int64_t now_ns, int64_t expected_ns, int64_t& out) const {
+        constexpr double kTie = 1e-7;  // in 1 - |dot|: about 0.05 degrees
+        double best = 2;
+        int64_t best_gap = 0;
+        bool found = false;
+        for (size_t i = 0; i < count_; ++i) {
+            const Item& e = entries_[(next_ + kSize - 1 - i) % kSize];
+            if (!e.head.valid || now_ns - e.time_ns > 250'000'000) continue;
+            double dot = 0;
+            for (int k = 0; k < 4; ++k) dot += double(e.head.pose.orientation[k]) * orientation[k];
+            const double d = 1 - std::fabs(dot);
+            const int64_t gap = e.time_ns > expected_ns ? e.time_ns - expected_ns : expected_ns - e.time_ns;
+            if (!found || d < best - kTie || (d < best + kTie && gap < best_gap)) {
+                best = d < best ? d : best;
+                best_gap = gap;
+                out = e.head.pose.time_ns;
+                found = true;
+            }
+        }
+        return found;
+    }
+    // True if every valid sample of the last `window_ns` is within a hair of the newest one.
+    bool still(int64_t now_ns, int64_t window_ns) const {
+        const Item* newest = nullptr;
+        size_t seen = 0;
+        for (size_t i = 0; i < count_; ++i) {
+            const Item& e = entries_[(next_ + kSize - 1 - i) % kSize];
+            if (now_ns - e.time_ns > window_ns) break;
+            if (!e.head.valid) return false;
+            if (!newest) newest = &e;
+            double dot = 0, dist2 = 0;
+            for (int k = 0; k < 4; ++k) dot += double(e.head.pose.orientation[k]) * newest->head.pose.orientation[k];
+            for (int k = 0; k < 3; ++k) {
+                const double p = double(e.head.pose.position[k]) - newest->head.pose.position[k];
+                dist2 += p * p;
+            }
+            if (1 - std::fabs(dot) > 8e-7 || dist2 > 9e-6) return false;  // ~0.15 degrees, 3 mm
+            ++seen;
+        }
+        return seen >= 5;
+    }
+
+private:
     static constexpr size_t kSize = 512;
     struct Item {
         int64_t time_ns = 0;
@@ -142,6 +189,64 @@ private:
     };
     Item entries_[kSize];
     size_t next_ = 0, count_ = 0;
+};
+
+// SteamVR reports the pose a frame was rendered with in its standing universe; the headset needs
+// it in its own tracking space. The two differ by a yaw and a translation (room setup plus our
+// floor offset). This learns that difference from moments when the head is still, when the newest
+// published pose and the rendered pose are the same pose.
+class StandingAlign {
+public:
+    void learn(const vr::HmdMatrix34_t& rendered, const link::Pose& raw) {
+        const double x = raw.orientation[0], y = raw.orientation[1], z = raw.orientation[2], w = raw.orientation[3];
+        const double raw_yaw = std::atan2(2 * (x * z + w * y), 1 - 2 * (x * x + y * y));
+        yaw_ = std::atan2(double(rendered.m[0][2]), double(rendered.m[2][2])) - raw_yaw;
+        const double c = std::cos(yaw_), s = std::sin(yaw_);
+        const float* p = raw.position;
+        t_[0] = rendered.m[0][3] - (c * p[0] + s * p[2]);
+        t_[1] = rendered.m[1][3] - p[1];
+        t_[2] = rendered.m[2][3] - (-s * p[0] + c * p[2]);
+        known_ = true;
+    }
+    bool known() const { return known_; }
+    // The rendered pose in the headset's tracking space (time_ns is left at 0).
+    link::Pose to_raw(const vr::HmdMatrix34_t& rendered) const {
+        const double c = std::cos(yaw_), s = std::sin(yaw_);
+        double r[3][3];
+        for (int j = 0; j < 3; ++j) {  // Ry(yaw)^T * R
+            r[0][j] = c * rendered.m[0][j] - s * rendered.m[2][j];
+            r[1][j] = rendered.m[1][j];
+            r[2][j] = s * rendered.m[0][j] + c * rendered.m[2][j];
+        }
+        double x, y, z, w;
+        const double tr = r[0][0] + r[1][1] + r[2][2];
+        if (tr > 0) {
+            const double k = std::sqrt(tr + 1) * 2;
+            w = k / 4, x = (r[2][1] - r[1][2]) / k, y = (r[0][2] - r[2][0]) / k, z = (r[1][0] - r[0][1]) / k;
+        } else if (r[0][0] > r[1][1] && r[0][0] > r[2][2]) {
+            const double k = std::sqrt(1 + r[0][0] - r[1][1] - r[2][2]) * 2;
+            w = (r[2][1] - r[1][2]) / k, x = k / 4, y = (r[0][1] + r[1][0]) / k, z = (r[0][2] + r[2][0]) / k;
+        } else if (r[1][1] > r[2][2]) {
+            const double k = std::sqrt(1 + r[1][1] - r[0][0] - r[2][2]) * 2;
+            w = (r[0][2] - r[2][0]) / k, x = (r[0][1] + r[1][0]) / k, y = k / 4, z = (r[1][2] + r[2][1]) / k;
+        } else {
+            const double k = std::sqrt(1 + r[2][2] - r[0][0] - r[1][1]) * 2;
+            w = (r[1][0] - r[0][1]) / k, x = (r[0][2] + r[2][0]) / k, y = (r[1][2] + r[2][1]) / k, z = k / 4;
+        }
+        link::Pose out;
+        const double n = std::sqrt(x * x + y * y + z * z + w * w);
+        out.orientation[0] = float(x / n), out.orientation[1] = float(y / n);
+        out.orientation[2] = float(z / n), out.orientation[3] = float(w / n);
+        const double px = rendered.m[0][3] - t_[0], pz = rendered.m[2][3] - t_[2];
+        out.position[0] = float(c * px - s * pz);
+        out.position[1] = float(rendered.m[1][3] - t_[1]);
+        out.position[2] = float(s * px + c * pz);
+        return out;
+    }
+
+private:
+    double yaw_ = 0, t_[3]{};
+    bool known_ = false;
 };
 
 // Velocity estimates from consecutive samples, so SteamVR can predict forward to the moment a

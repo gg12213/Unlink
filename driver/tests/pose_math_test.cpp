@@ -118,5 +118,60 @@ int main() {
         CHECK(one.predicted(1, 20'000'000, 1.0).valid);  // no older sample: unchanged
     }
 
+    {
+        // A standing universe turned 0.7 rad from the headset's space and shifted.
+        const double yaw = 0.7, c = std::cos(yaw), s = std::sin(yaw);
+        auto standing = [&](double head_yaw, double px, double py, double pz) {
+            vr::HmdMatrix34_t m{};
+            const double a = head_yaw + yaw;
+            m.m[0][0] = float(std::cos(a)), m.m[0][2] = float(std::sin(a));
+            m.m[1][1] = 1;
+            m.m[2][0] = float(-std::sin(a)), m.m[2][2] = float(std::cos(a));
+            m.m[0][3] = float(c * px + s * pz + 0.3);
+            m.m[1][3] = float(py + 1.6);
+            m.m[2][3] = float(-s * px + c * pz - 0.2);
+            return m;
+        };
+        ulnk::link::Pose still;
+        still.orientation[1] = float(std::sin(0.1));
+        still.orientation[3] = float(std::cos(0.1));
+        still.position[0] = 0.5f, still.position[1] = 0.1f, still.position[2] = -0.4f;
+        ulnk::device::StandingAlign align;
+        CHECK(!align.known());
+        align.learn(standing(0.2, 0.5, 0.1, -0.4), still);
+        CHECK(align.known());
+        for (double turned : {-2.9, -1.0, 0.0, 1.3, 3.0}) {
+            const auto out = align.to_raw(standing(turned, -0.2, 0.3, 0.9));
+            const double dot = out.orientation[1] * std::sin(turned / 2) + out.orientation[3] * std::cos(turned / 2);
+            CHECK(std::fabs(dot) > 0.99999);
+            CHECK(std::fabs(out.position[0] + 0.2f) < 1e-4f);
+            CHECK(std::fabs(out.position[1] - 0.3f) < 1e-4f);
+            CHECK(std::fabs(out.position[2] - 0.9f) < 1e-4f);
+        }
+    }
+    {
+        ulnk::device::HeadHistory turning, resting;
+        for (int i = 0; i < 50; ++i) {
+            ulnk::link::HeadEntry e;
+            e.valid = true;
+            e.pose.time_ns = 1000 + i;
+            resting.push(int64_t(i) * 4'000'000, e);
+            e.pose.orientation[1] = float(std::sin(i * 0.01));
+            e.pose.orientation[3] = float(std::cos(i * 0.01));
+            turning.push(int64_t(i) * 4'000'000, e);
+        }
+        const int64_t now = 49 * 4'000'000;
+        CHECK(resting.still(now, 150'000'000));
+        CHECK(!turning.still(now, 150'000'000));
+        const float q[4] = {0, float(std::sin(0.30)), 0, float(std::cos(0.30))};
+        int64_t t = 0;
+        CHECK(turning.time_of(q, now, now, t));
+        CHECK(t == 1030);  // the sample with that rotation, whatever time was expected
+        const float same[4] = {0, 0, 0, 1};
+        CHECK(resting.time_of(same, now, 40 * 4'000'000, t));
+        CHECK(t == 1040);  // all equal: the one closest to the expected time
+        CHECK(!resting.time_of(same, now + 1'000'000'000, now, t));  // nothing recent
+    }
+
     return failures == 0 ? 0 : 1;
 }

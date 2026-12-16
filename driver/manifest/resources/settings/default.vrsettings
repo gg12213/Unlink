@@ -8,6 +8,7 @@
     "bitrate_mbps": 100,
     "floor_offset_m": 1.6,
     "floor_from_headset": 1.0,
+    "exact_pose": 1.0,
     "render_pose_age_ms": -1.0,
     "photon_latency_ms": 25.0,
     "render_lead_ms": 0.0,

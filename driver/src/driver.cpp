@@ -350,6 +350,7 @@ public:
             const float age = setting_float("render_pose_age_ms", -1.f, -1.f, 100.f);
             render_pose_age_ms_.store(age >= 0.f ? age : 1000.f / float(fps) + 4.f);
         }
+        exact_pose_ = setting_float("exact_pose", 1.f, 0.f, 1.f) > 0.5f;
         g_photon_ms = setting_float("photon_latency_ms", 25.f, 0.f, 100.f);
         render_lead_ms_ = setting_float("render_lead_ms", 0.f, 0.f, 60.f);
         floor_offset_ = setting_float("floor_offset_m", 1.6f, -3.f, 3.f);
@@ -439,11 +440,33 @@ public:
     void LeaveStandby() override {}
 
 private:
-    // The head pose the compositor is rendering for, echoed with each frame. SteamVR does not
-    // say which pose a Present() used, so this is the newest one the driver has published:
-    // an approximation, to be measured on hardware.
+    // The head pose of the picture being presented, echoed with it so the headset can reproject.
+    // SteamVR's newest frame timing entry belongs to that picture and holds the pose the app
+    // rendered with (checked against a test app that encodes its frame number in the picture).
+    // The estimate from `render_pose_age_ms` is only the fallback.
     ulnk::link::HeadEntry head_for_frame(uint64_t extra_age_ns) {
+        vr::Compositor_FrameTiming timing{};
+        timing.m_nSize = sizeof(timing);
+        const bool have_timing = exact_pose_ && vr::VRServerDriverHost()->GetFrameTimings(&timing, 1) >= 1 &&
+                                 timing.m_HmdPose.bPoseIsValid;
         std::lock_guard<std::mutex> lock(head_mutex_);
+        if (have_timing && head_.valid) {
+            const auto& rendered = timing.m_HmdPose.mDeviceToAbsoluteTracking;
+            const int64_t now = int64_t(steady_ns());
+            if (history_.still(now, 250'000'000)) {
+                ulnk::link::Pose published = head_.pose;
+                align_.learn(rendered, published);
+            }
+            ulnk::link::HeadEntry exact;
+            exact.pose = align_.to_raw(rendered);
+            const int64_t expected = now - int64_t(1e9 / double(g_fps)) - 4'000'000;
+            if (align_.known() && history_.time_of(exact.pose.orientation, now, expected, exact.pose.time_ns)) {
+                exact.valid = true;
+                ++exact_frames_;
+                return exact;
+            }
+        }
+        ++estimated_frames_;
         // The pose from `render_pose_age_ms` ago: SteamVR picked the pose it rendered with before
         // the picture reached Present. Tunable (driver settings) because it is measured by eye.
         const int64_t age = int64_t(double(render_pose_age_ms_.load()) * 1e6) + int64_t(extra_age_ns);
@@ -475,6 +498,9 @@ private:
     }
 
     bool floor_from_headset_ = true;
+    bool exact_pose_ = true;
+    dev::StandingAlign align_;  // guarded by head_mutex_
+    std::atomic<uint64_t> exact_frames_{0}, estimated_frames_{0};
     uint32_t floor_seen_ = 0;
     float floor_offset_ = 0.f, controller_gain_ = 0.5f, head_gain_ = 0.f, age_compensation_ = 1.f;
     dev::Motion head_motion_, left_motion_, right_motion_;
@@ -606,11 +632,12 @@ private:
         char line[320];
         std::snprintf(line, sizeof(line),
                       "Unlink link=%s state=%u present=%llu copied=%llu encoded=%llu sent=%llu dropped=%llu "
-                      "failed=%llu bytes=%llu size=%ux%u format=%u",
+                      "failed=%llu bytes=%llu size=%ux%u format=%u pose_exact=%llu pose_estimated=%llu",
                       link_.connected() ? "up" : "down", unsigned(link_.state()),
                       (unsigned long long)s.presents, (unsigned long long)s.copied,
                       (unsigned long long)s.encoded, (unsigned long long)s.sent,
-                      (unsigned long long)s.dropped, (unsigned long long)s.failed, (unsigned long long)s.bytes, s.width, s.height, s.format);
+                      (unsigned long long)s.dropped, (unsigned long long)s.failed, (unsigned long long)s.bytes, s.width, s.height, s.format,
+                      (unsigned long long)exact_frames_.load(), (unsigned long long)estimated_frames_.load());
         log(line);
     }
 
