@@ -21,6 +21,20 @@ const TARGET: usize = 2_880;
 const MAX_DRIFT: f64 = 0.005;
 /// Length of the fade in after silence and the fade out into it (2 ms): no clicks.
 const FADE: f32 = 1.0 / 96.0;
+/// The headset sends its microphone very quietly (speech often peaks below 5% of full scale), so
+/// it is amplified on the way into the virtual cable (+18 dB).
+const DEVICE_GAIN: f32 = 8.0;
+
+/// Amplifies one sample, bending smoothly towards full scale instead of clipping.
+fn amplify(sample: f32, gain: f32) -> f32 {
+    const KNEE: f32 = 0.8;
+    let v = sample * gain;
+    if v.abs() <= KNEE {
+        v
+    } else {
+        v.signum() * (KNEE + (1.0 - KNEE) * ((v.abs() - KNEE) / (1.0 - KNEE)).tanh())
+    }
+}
 
 /// Mono samples between the network and the audio device, resampled on the way out.
 #[derive(Debug)]
@@ -31,6 +45,7 @@ pub struct JitterBuffer {
     pos: f64,
     gain: f32,
     last: f32,
+    boost: f32,
 }
 
 impl JitterBuffer {
@@ -42,15 +57,17 @@ impl JitterBuffer {
             pos: 0.0,
             gain: 0.0,
             last: 0.0,
+            boost: 1.0,
         }
     }
 
     /// Adds little-endian signed 16-bit samples from the headset. A trailing odd byte is ignored.
     pub fn push_i16(&mut self, bytes: &[u8]) {
+        let boost = self.boost;
         self.samples.extend(
             bytes
                 .chunks_exact(2)
-                .map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0),
+                .map(|b| amplify(f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0, boost)),
         );
         if self.samples.len() > MAX {
             self.samples.drain(..self.samples.len() - KEEP);
@@ -190,7 +207,10 @@ impl MicOutput {
                 }
                 let config: cpal::StreamConfig = supported.into();
                 let channels = usize::from(config.channels);
-                let buffer = Arc::new(Mutex::new(JitterBuffer::new(config.sample_rate)));
+                let buffer = Arc::new(Mutex::new(JitterBuffer {
+                    boost: DEVICE_GAIN,
+                    ..JitterBuffer::new(config.sample_rate)
+                }));
                 let shared = Arc::clone(&buffer);
                 let stream = device
                     .build_output_stream(
@@ -278,6 +298,15 @@ mod tests {
         j.fill(&mut out, 2);
         assert!(out[0] > 0.0 && out[0] < 0.02, "starts with a fade in");
         assert!((out[399] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn quiet_speech_is_amplified_and_loud_speech_never_clips() {
+        assert!((amplify(0.02, 8.0) - 0.16).abs() < 1e-6);
+        for v in [0.11f32, 0.5, 1.0, -1.0] {
+            assert!(amplify(v, 8.0).abs() <= 1.0);
+        }
+        assert!(amplify(0.12, 8.0) > amplify(0.11, 8.0));
     }
 
     #[test]

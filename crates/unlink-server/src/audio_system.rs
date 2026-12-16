@@ -100,7 +100,8 @@ fn safe_id(id: &str) -> Result<&str, String> {
 }
 
 /// PowerShell that makes the given recording endpoint the default microphone (every role),
-/// prints `ready`, waits for its input to close and puts the previous defaults back.
+/// prints `ready`, keeps it the default until its input closes (SteamVR has been seen moving the
+/// default microphone mid-session) and then puts the previous defaults back.
 pub fn windows_script(input: &str) -> Result<String, String> {
     let sets = format!("$sets += , @(1, '{}')", safe_id(input)?);
     Ok(format!(
@@ -149,7 +150,22 @@ try {{
     }}
     [Console]::Out.WriteLine('ready')
     [Console]::Out.Flush()
-    while ($null -ne [Console]::In.ReadLine()) {{ }}
+    # Console.In reads synchronously even when asked not to; the raw stream does not.
+    $stdin = [Console]::OpenStandardInput()
+    $buffer = New-Object byte[] 16
+    $read = $stdin.ReadAsync($buffer, 0, 16)
+    while ($true) {{
+        if ($read.Wait(500)) {{
+            if ($read.Result -eq 0) {{ break }}
+            $read = $stdin.ReadAsync($buffer, 0, 16)
+        }} else {{
+            foreach ($s in $sets) {{
+                foreach ($role in 0, 1, 2) {{
+                    try {{ if ([UnlinkAudio]::Get($s[0], $role) -ne $s[1]) {{ [UnlinkAudio]::Set($s[1], $role) }} }} catch {{ }}
+                }}
+            }}
+        }}
+    }}
 }} finally {{
     foreach ($u in $undo) {{
         # Leave it alone if the user picked another device in the meantime.
@@ -424,6 +440,42 @@ mod tests {
         assert!(windows_script("wasapi:{0.0.1.00000000}.{8c58af61-7761}").is_ok());
         assert!(windows_script("x'; Remove-Item y; '").is_err());
         assert!(windows_script("").is_err());
+    }
+
+    /// Runs the real helper: it must make VB-CABLE the default microphone, take it back after
+    /// something else moves it, and restore the original at the end.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "changes the default microphone for a few seconds; needs VB-CABLE"]
+    fn the_windows_helper_holds_the_microphone_and_restores_it() {
+        use cpal::traits::{DeviceTrait, HostTrait};
+        let host = cpal::default_host();
+        let name = || {
+            let d = host.default_input_device().unwrap();
+            d.description().unwrap().name().to_owned()
+        };
+        let before = name();
+        let id_of = |want: &str| {
+            let mut all = host.input_devices().unwrap();
+            let d = all.find(|d| d.description().unwrap().name() == want);
+            d.unwrap().id().unwrap().to_string()
+        };
+        let cable = "CABLE Output (VB-Audio Virtual Cable)";
+        let held = hold_windows_microphone(&id_of(cable)).unwrap();
+        let during = name();
+        let thief = windows_script(&id_of(&before)).unwrap().replace(
+            "[Console]::Out.WriteLine('ready')",
+            "[Environment]::Exit(0)",
+        );
+        let mut command = Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", &thief]);
+        assert!(command.output().unwrap().status.success());
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let after_theft = name();
+        drop(held);
+        assert_eq!(during, cable);
+        assert_eq!(after_theft, cable);
+        assert_eq!(name(), before);
     }
 
     #[test]

@@ -151,6 +151,56 @@ impl Silence {
     }
 }
 
+/// Watches the blocks on their way to the headset: reports how loud the captured PC sound is,
+/// and mixes one short beep in after the headset's player has unmuted itself (it stays muted
+/// for its first 5 s), so "no sound" can be told apart from "nothing was playing".
+#[derive(Default)]
+struct Monitor {
+    blocks: u64,
+    peak: f32,
+}
+
+impl Monitor {
+    const BEEP: std::ops::Range<u64> = 800..900;
+    const REPORT_EVERY: u64 = 1_000;
+
+    fn process(&mut self, block: &mut [u8]) -> Option<String> {
+        for s in block.chunks_exact(4) {
+            self.peak = self
+                .peak
+                .max(f32::from_le_bytes([s[0], s[1], s[2], s[3]]).abs());
+        }
+        let n = self.blocks;
+        self.blocks += 1;
+        if Self::BEEP.contains(&n) {
+            let first = (n - Self::BEEP.start) * BLOCK_FRAMES as u64;
+            for (i, frame) in block.chunks_exact_mut(8).enumerate() {
+                let t = (first + i as u64) as f32 / SAMPLE_RATE as f32;
+                let tone = 0.2 * (std::f32::consts::TAU * 660.0 * t).sin();
+                for s in frame.chunks_exact_mut(4) {
+                    let v = f32::from_le_bytes([s[0], s[1], s[2], s[3]]) + tone;
+                    s.copy_from_slice(&v.clamp(-1.0, 1.0).to_le_bytes());
+                }
+            }
+        }
+        if n == Self::BEEP.start {
+            return Some("Audio: playing a 1 second test beep in the headset now.".to_owned());
+        }
+        if self.blocks % Self::REPORT_EVERY == 0 {
+            let peak = std::mem::take(&mut self.peak);
+            return Some(if peak > 0.001 {
+                format!(
+                    "Audio: sending PC sound (loudest {:.0}% in the last 10 s).",
+                    peak * 100.0
+                )
+            } else {
+                "Audio: nothing has played on the PC's output device in the last 10 s.".to_owned()
+            });
+        }
+        None
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -176,18 +226,14 @@ impl Capture {
     pub fn source(&self) -> Box<dyn FnMut() -> Option<Vec<u8>> + Send> {
         let queue = Arc::clone(&self.queue);
         let mut silence = Silence::default();
-        let mut heard = false;
+        let mut monitor = Monitor::default();
         Box::new(move || {
             let block = lock(&queue).pop_block();
-            if let (false, Some(b)) = (heard, &block) {
-                if b.chunks_exact(4)
-                    .any(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]]).abs() > 0.001)
-                {
-                    heard = true;
-                    eprintln!("Audio: PC sound detected, sending it to the headset.");
-                }
+            let mut out = silence.fill(block, std::time::Instant::now())?;
+            if let Some(line) = monitor.process(&mut out) {
+                eprintln!("{line}");
             }
-            silence.fill(block, std::time::Instant::now())
+            Some(out)
         })
     }
 
@@ -478,6 +524,30 @@ mod tests {
         // After a long stall it does not owe a pile of silence.
         assert!(s.fill(None, at(5_000)).is_some());
         assert!(s.fill(None, at(5_001)).is_none());
+    }
+
+    #[test]
+    fn the_monitor_beeps_once_and_reports_what_was_captured() {
+        let mut m = Monitor::default();
+        let mut lines = Vec::new();
+        let mut beeped = 0;
+        for _ in 0..2_000 {
+            let mut block = vec![0u8; BLOCK_BYTES];
+            lines.extend(m.process(&mut block));
+            beeped += u32::from(block.iter().any(|b| *b != 0));
+        }
+        assert_eq!(beeped, 100);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("beep") && lines[1].contains("nothing has played"));
+        let mut lines = Vec::new();
+        for _ in 0..1_000 {
+            let mut block = 0.5f32.to_le_bytes().repeat(BLOCK_FRAMES * 2);
+            lines.extend(m.process(&mut block));
+        }
+        assert_eq!(
+            lines,
+            ["Audio: sending PC sound (loudest 50% in the last 10 s)."]
+        );
     }
 
     #[test]
