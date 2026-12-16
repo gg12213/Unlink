@@ -676,6 +676,9 @@ fn serve_launch(
                     y_m
                 );
             }
+            Notice::HeadsetAudioLog(line) => {
+                let _ = writeln!(o, "Headset audio: {line}");
+            }
             Notice::ToneStarted => {
                 let _ = writeln!(o, "Launch: test tone started (440 Hz, quiet).");
             }

@@ -161,6 +161,8 @@ pub enum Notice {
     },
     /// The test tone started.
     ToneStarted,
+    /// A line about audio from the headset's own log.
+    HeadsetAudioLog(String),
     /// The loudest microphone sample in the last second (signed 16-bit scale).
     Microphone {
         peak: u16,
@@ -317,6 +319,43 @@ impl std::fmt::Debug for HapticSource {
     }
 }
 
+/// The topic the headset sends its own log on, as records with embedded text.
+const LOG_CHANNEL: u8 = 0x21;
+
+/// Picks the audio player's lines out of the headset's log, a bounded number of them: enough to
+/// see whether playback started, unmuted and receives blocks. Nothing else is read or kept.
+#[derive(Debug, Default)]
+struct HeadsetAudioLog {
+    shown: u32,
+    metrics: u32,
+}
+
+impl HeadsetAudioLog {
+    fn lines(&mut self, payload: &[u8]) -> Vec<String> {
+        const WANTED: [&str; 2] = ["AudioPlayer", "audio control type"];
+        let mut found = Vec::new();
+        for run in payload.split(|b| !(0x20..0x7f).contains(b)) {
+            if self.shown >= 60 || run.len() < 11 {
+                continue;
+            }
+            let text = String::from_utf8_lossy(run);
+            let Some(at) = WANTED.iter().find_map(|w| text.find(w)) else {
+                continue;
+            };
+            let line: String = text[at..].chars().take(160).collect();
+            if line.contains("Metrics") {
+                self.metrics += 1;
+                if self.metrics > 12 {
+                    continue;
+                }
+            }
+            self.shown += 1;
+            found.push(line);
+        }
+        found
+    }
+}
+
 /// Where PC audio comes from: 10 ms stereo `f32` blocks (3,840 bytes), `None` when none is ready.
 pub struct AudioSource(pub Box<dyn FnMut() -> Option<Vec<u8>> + Send>);
 
@@ -383,6 +422,7 @@ pub struct ControlSession {
     haptic_source: Option<HapticSource>,
     audio_source: Option<AudioSource>,
     mic_sink: Option<crate::audio_mic::MicSink>,
+    headset_log: HeadsetAudioLog,
     haptic_seq: u32,
     /// Stops to send: `(due, hand)`.
     haptic_stops: Vec<(u64, u8)>,
@@ -456,6 +496,7 @@ impl ControlSession {
             haptic_source: None,
             audio_source: None,
             mic_sink: None,
+            headset_log: HeadsetAudioLog::default(),
             haptic_seq: 0,
             haptic_stops: Vec::new(),
             haptic_reset_sent: false,
@@ -693,6 +734,11 @@ impl ControlSession {
                         self.latest_poses = Some(poses);
                         self.tracking_dirty = true;
                     }
+                }
+            }
+            LOG_CHANNEL => {
+                for line in self.headset_log.lines(&frame.payload) {
+                    out.notices.push(Notice::HeadsetAudioLog(line));
                 }
             }
             audio::CHANNEL => {
@@ -2287,6 +2333,20 @@ mod tests {
         let m = audio_messages(&s.tick(5030 * MS).to_peer);
         assert_eq!(m.len(), 1, "the third; the wrong-sized block is skipped");
         assert!(audio_messages(&s.tick(5100 * MS).to_peer).is_empty());
+    }
+
+    #[test]
+    fn only_bounded_audio_player_lines_are_taken_from_the_headset_log() {
+        let mut log = HeadsetAudioLog::default();
+        let record =
+            b"\x01\x02SomeOtherThing: not for us\x00\x07AudioPlayer: start muting\x00\x03short";
+        assert_eq!(log.lines(record), ["AudioPlayer: start muting"]);
+        let metrics = b"\x00AudioPlayer: NetworkMetrics: [5.6,14.6]9.8\x00";
+        let shown: usize = (0..100).map(|_| log.lines(metrics).len()).sum();
+        assert_eq!(shown, 12);
+        let other = b"\x00AudioPlayer: end muting\x00";
+        let shown: usize = (0..100).map(|_| log.lines(other).len()).sum();
+        assert_eq!(shown, 60 - 13);
     }
 
     #[test]

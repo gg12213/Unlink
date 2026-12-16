@@ -527,6 +527,66 @@ mod tests {
         assert!(!linux_defaults_script(false).contains("set-default-source"));
     }
 
+    /// The whole playback path up to the network on this PC: take over the defaults as a session
+    /// does, play a tone like an ordinary app (to whatever the default output is) and check that
+    /// the session's audio source yields it.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "changes the default audio device and plays a tone; needs the Steam devices"]
+    fn sound_played_by_an_ordinary_app_reaches_the_session_source() {
+        let mut setup = AudioSetup::start(true, false).unwrap();
+        println!("{}", setup.messages.join("\n"));
+        setup.connected().unwrap();
+        let path = std::env::temp_dir().join("unlink-test-tone.wav");
+        let frames = 48_000u32 * 4;
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + frames * 2).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        for v in [16u32, 0x0001_0001, 48_000, 96_000, 0x0010_0002] {
+            wav.extend(v.to_le_bytes());
+        }
+        wav.extend(b"data");
+        wav.extend((frames * 2).to_le_bytes());
+        for i in 0..frames {
+            let t = i as f32 / 48_000.0;
+            let v = 0.3 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+            wav.extend(((v * 32767.0) as i16).to_le_bytes());
+        }
+        std::fs::write(&path, wav).unwrap();
+        let mut player = Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(format!(
+                "(New-Object System.Media.SoundPlayer '{}').PlaySync()",
+                path.display()
+            ))
+            .spawn()
+            .unwrap();
+        let mut source = setup.capture.source();
+        let start = std::time::Instant::now();
+        let (mut blocks, mut loud, mut peak) = (0, 0, 0f32);
+        while start.elapsed() < std::time::Duration::from_secs(7) {
+            while let Some(b) = source() {
+                blocks += 1;
+                let p = b
+                    .chunks_exact(4)
+                    .map(|s| f32::from_le_bytes([s[0], s[1], s[2], s[3]]).abs())
+                    .fold(0f32, f32::max);
+                loud += usize::from(p > 0.001);
+                peak = peak.max(p);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = player.wait();
+        let _ = std::fs::remove_file(&path);
+        setup.disconnected();
+        println!("{blocks} blocks in 7 s, {loud} with sound, peak {peak:.3}");
+        assert!(
+            loud > 200,
+            "a 4 s tone should give about 400 blocks with sound"
+        );
+    }
+
     /// Runs the real helper on this PC: it must take over the default output, take it back when
     /// something moves it to the microphone cable, and restore the original afterwards. The
     /// default output changes for a few seconds while this runs.
