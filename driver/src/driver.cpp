@@ -444,7 +444,8 @@ public:
 private:
     // The head pose of the picture being presented, echoed with it so the headset can reproject.
     // SteamVR's newest frame timing entry belongs to that picture and holds the pose the app
-    // rendered with (checked against a test app that encodes its frame number in the picture).
+    // rendered with (checked against a test app that encodes its frame number in the picture);
+    // RenderMatch turns that back into the headset sample it came from.
     // The estimate from `render_pose_age_ms` is only the fallback.
     ulnk::link::HeadEntry head_for_frame(uint64_t extra_age_ns) {
         vr::Compositor_FrameTiming timing{};
@@ -453,19 +454,13 @@ private:
                                  timing.m_HmdPose.bPoseIsValid;
         std::lock_guard<std::mutex> lock(head_mutex_);
         if (have_timing && head_.valid) {
-            const auto& rendered = timing.m_HmdPose.mDeviceToAbsoluteTracking;
             const int64_t now = int64_t(steady_ns());
-            if (history_.still(now, 250'000'000)) {
-                ulnk::link::Pose published = head_.pose;
-                align_.learn(rendered, published);
-            }
-            ulnk::link::HeadEntry exact;
-            exact.pose = align_.to_raw(rendered);
             const int64_t expected = now - int64_t(1e9 / double(g_fps)) - 4'000'000;
-            if (align_.known() && history_.time_of(exact.pose.orientation, now, expected, exact.pose.time_ns)) {
-                exact.valid = true;
-                ++exact_frames_;
-                return exact;
+            ulnk::link::HeadEntry rendered;
+            switch (match_.match(history_, timing.m_HmdPose.mDeviceToAbsoluteTracking, now, expected, rendered)) {
+                case dev::RenderMatch::Result::kExact: ++exact_frames_; return rendered;
+                case dev::RenderMatch::Result::kClose: ++close_frames_; return rendered;
+                case dev::RenderMatch::Result::kNone: break;
             }
         }
         ++estimated_frames_;
@@ -516,8 +511,8 @@ private:
 
     bool floor_from_headset_ = true;
     bool exact_pose_ = true;
-    dev::StandingAlign align_;  // guarded by head_mutex_
-    std::atomic<uint64_t> exact_frames_{0}, estimated_frames_{0};
+    dev::RenderMatch match_;  // guarded by head_mutex_
+    std::atomic<uint64_t> exact_frames_{0}, close_frames_{0}, estimated_frames_{0};
     uint32_t floor_seen_ = 0;
     float floor_offset_ = 0.f, controller_gain_ = 0.5f, head_gain_ = 0.f, age_compensation_ = 1.f;
     dev::Motion head_motion_, left_motion_, right_motion_;
@@ -654,15 +649,16 @@ private:
         last_report_ = now;
         if (!display_) return;
         const auto s = display_->stats();
-        char line[320];
+        char line[384];
         std::snprintf(line, sizeof(line),
                       "Unlink link=%s state=%u present=%llu copied=%llu encoded=%llu sent=%llu dropped=%llu "
-                      "failed=%llu bytes=%llu size=%ux%u format=%u pose_exact=%llu pose_estimated=%llu",
+                      "failed=%llu bytes=%llu size=%ux%u format=%u pose_exact=%llu pose_close=%llu pose_estimated=%llu",
                       link_.connected() ? "up" : "down", unsigned(link_.state()),
                       (unsigned long long)s.presents, (unsigned long long)s.copied,
                       (unsigned long long)s.encoded, (unsigned long long)s.sent,
                       (unsigned long long)s.dropped, (unsigned long long)s.failed, (unsigned long long)s.bytes, s.width, s.height, s.format,
-                      (unsigned long long)exact_frames_.load(), (unsigned long long)estimated_frames_.load());
+                      (unsigned long long)exact_frames_.load(), (unsigned long long)close_frames_.load(),
+                      (unsigned long long)estimated_frames_.load());
         log(line);
     }
 

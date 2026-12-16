@@ -134,54 +134,15 @@ public:
         return out;
     }
 
-private:
-public:
-    // The headset timestamp that belongs to `orientation`: that of the recent sample closest to
-    // it in rotation, and among equally close ones (a still head) the one received closest to
-    // `expected_ns`. Returns false if there is no valid sample in the last 250 ms.
-    bool time_of(const float orientation[4], int64_t now_ns, int64_t expected_ns, int64_t& out) const {
-        constexpr double kTie = 1e-7;  // in 1 - |dot|: about 0.05 degrees
-        double best = 2;
-        int64_t best_gap = 0;
-        bool found = false;
+    // Calls `f(received_ns, pose)` for every valid sample received in the `max_age_ns` before
+    // `now_ns`, newest first.
+    template <class F>
+    void recent(int64_t now_ns, int64_t max_age_ns, F&& f) const {
         for (size_t i = 0; i < count_; ++i) {
             const Item& e = entries_[(next_ + kSize - 1 - i) % kSize];
-            if (!e.head.valid || now_ns - e.time_ns > 250'000'000) continue;
-            // A turning head passes the same orientation more than once; only samples from around
-            // the render time can be this picture's.
-            if (e.time_ns < expected_ns - 60'000'000) continue;
-            double dot = 0;
-            for (int k = 0; k < 4; ++k) dot += double(e.head.pose.orientation[k]) * orientation[k];
-            const double d = 1 - std::fabs(dot);
-            const int64_t gap = e.time_ns > expected_ns ? e.time_ns - expected_ns : expected_ns - e.time_ns;
-            if (!found || d < best - kTie || (d < best + kTie && gap < best_gap)) {
-                best = d < best ? d : best;
-                best_gap = gap;
-                out = e.head.pose.time_ns;
-                found = true;
-            }
+            if (now_ns - e.time_ns > max_age_ns) break;
+            if (e.head.valid) f(e.time_ns, e.head.pose);
         }
-        return found;
-    }
-    // True if every valid sample of the last `window_ns` is within a hair of the newest one.
-    bool still(int64_t now_ns, int64_t window_ns) const {
-        const Item* newest = nullptr;
-        size_t seen = 0;
-        for (size_t i = 0; i < count_; ++i) {
-            const Item& e = entries_[(next_ + kSize - 1 - i) % kSize];
-            if (now_ns - e.time_ns > window_ns) break;
-            if (!e.head.valid) return false;
-            if (!newest) newest = &e;
-            double dot = 0, dist2 = 0;
-            for (int k = 0; k < 4; ++k) dot += double(e.head.pose.orientation[k]) * newest->head.pose.orientation[k];
-            for (int k = 0; k < 3; ++k) {
-                const double p = double(e.head.pose.position[k]) - newest->head.pose.position[k];
-                dist2 += p * p;
-            }
-            if (1 - std::fabs(dot) > 8e-7 || dist2 > 9e-6) return false;  // ~0.15 degrees, 3 mm
-            ++seen;
-        }
-        return seen >= 5;
     }
 
 private:
@@ -194,33 +155,148 @@ private:
     size_t next_ = 0, count_ = 0;
 };
 
-// SteamVR reports the pose a frame was rendered with in its standing universe; the headset needs
-// it in its own tracking space. The two differ by a yaw and a translation (room setup plus our
-// floor offset). This learns that difference from moments when the head is still, when the newest
-// published pose and the rendered pose are the same pose.
-class StandingAlign {
+// Finds the published head sample a picture was rendered with.
+//
+// SteamVR is given each headset sample unchanged (no velocity, no time offset), so the pose it
+// renders a picture with is one of those samples, moved into its standing universe by a fixed yaw
+// and translation (room setup plus our floor offset). The headset reprojects from the pose echoed
+// with the picture, so that must be the very same sample with its own timestamp: a neighbouring
+// sample, or the right one seen through a slightly wrong yaw, shows up as the world shaking.
+//
+// Neither the yaw and translation nor the sample are known in advance. Every recent sample with
+// the picture's pitch and roll implies one yaw and translation; only the true sample implies the
+// same one picture after picture, so agreement across a few pictures locks it. This needs no
+// moment of stillness (a worn headset is never still) and re-locks by itself after a recenter.
+class RenderMatch {
 public:
-    void learn(const vr::HmdMatrix34_t& rendered, const link::Pose& raw) {
-        const double x = raw.orientation[0], y = raw.orientation[1], z = raw.orientation[2], w = raw.orientation[3];
-        const double raw_yaw = std::atan2(2 * (x * z + w * y), 1 - 2 * (x * x + y * y));
-        const double yaw = std::atan2(double(rendered.m[0][2]), double(rendered.m[2][2])) - raw_yaw;
-        const double c = std::cos(yaw), s = std::sin(yaw);
-        const float* p = raw.position;
-        const double t[3] = {rendered.m[0][3] - (c * p[0] + s * p[2]), rendered.m[1][3] - double(p[1]),
-                             rendered.m[2][3] - (-s * p[0] + c * p[2])};
-        // Keep the current answer unless the difference is real: relearning the leftovers of
-        // head micro-motion every frame would itself shake the picture.
-        if (known_ && std::fabs(std::remainder(yaw - yaw_, 6.283185307179586)) < 0.004 &&
-            std::fabs(t[0] - t_[0]) < 0.01 && std::fabs(t[1] - t_[1]) < 0.01 && std::fabs(t[2] - t_[2]) < 0.01)
-            return;
-        yaw_ = yaw;
-        for (int i = 0; i < 3; ++i) t_[i] = t[i];
-        known_ = true;
-    }
+    enum class Result {
+        kExact,  // `out` is the sample itself
+        kClose,  // locked, but no sample fits: `out` is the rendered pose moved back by the lock
+        kNone,   // not locked yet
+    };
+
     bool known() const { return known_; }
+
+    // `expected_ns` is when the sample was probably received; it only breaks ties between samples
+    // that fit equally well (a head at rest).
+    Result match(const HeadHistory& history, const vr::HmdMatrix34_t& rendered, int64_t now_ns,
+                 int64_t expected_ns, link::HeadEntry& out) {
+        double rr[3][3], pr[3];
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) rr[i][j] = rendered.m[i][j];
+            pr[i] = rendered.m[i][3];
+        }
+        Frame frame;
+        const link::Pose* best = nullptr;
+        double best_err = 0;
+        int64_t best_gap = 0;
+        const link::Pose* nearest = nullptr;
+        double nearest_err = 1e9;
+        history.recent(now_ns, kWindowNs, [&](int64_t received, const link::Pose& p) {
+            double rs[3][3];
+            rotation(p.orientation, rs);
+            double d[3][3];  // rendered * sample^T: a pure yaw if this is the sample
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j)
+                    d[i][j] = rr[i][0] * rs[j][0] + rr[i][1] * rs[j][1] + rr[i][2] * rs[j][2];
+            const double tilt = std::sqrt(d[0][1] * d[0][1] + d[2][1] * d[2][1]);
+            Fit fit;
+            fit.tilt = tilt;
+            fit.yaw = std::atan2(d[0][2] - d[2][0], d[0][0] + d[2][2]);
+            const double c = std::cos(fit.yaw), s = std::sin(fit.yaw);
+            fit.t[0] = pr[0] - (c * p.position[0] + s * p.position[2]);
+            fit.t[1] = pr[1] - double(p.position[1]);
+            fit.t[2] = pr[2] - (-s * p.position[0] + c * p.position[2]);
+            if (known_) {
+                const double dyaw = std::fabs(std::remainder(fit.yaw - lock_.yaw, kTau));
+                // Pitch and roll do not depend on the lock, so the sample itself fits them best.
+                const double err = tilt;
+                if (dyaw + tilt < nearest_err) nearest_err = dyaw + tilt, nearest = &p;
+                if (tilt < kTilt && agree(fit, lock_)) {
+                    const int64_t gap = received > expected_ns ? received - expected_ns : expected_ns - received;
+                    if (!best || err < best_err - kTie || (err < best_err + kTie && gap < best_gap)) {
+                        best_err = !best || err < best_err ? err : best_err;
+                        best = &p, best_gap = gap;
+                        frame.matched = fit;
+                    }
+                }
+            }
+            if (tilt < kTilt && frame.count < kFits) frame.fits[frame.count++] = fit;
+        });
+        if (best) {
+            // Only a fit at rounding precision may move the lock, or a lookalike neighbour
+            // would pull it away from the true one.
+            if (frame.matched.tilt < kCertain) lock_ = frame.matched;
+            misses_ = 0;
+            out.valid = true;
+            out.pose = *best;
+            return Result::kExact;
+        }
+        ++misses_;
+        if ((!known_ || misses_ >= 3) && vote(frame)) misses_ = 0;
+        frames_[next_] = frame;
+        next_ = (next_ + 1) % kFrames;
+        if (!known_ || !nearest) return Result::kNone;
+        out.valid = true;
+        out.pose = to_raw(rendered);
+        out.pose.time_ns = nearest->time_ns;
+        return Result::kClose;
+    }
+
+private:
+    static constexpr double kTau = 6.283185307179586;
+    static constexpr double kTilt = 6e-5;  // radians; float rounding is about 1e-6
+    static constexpr double kCertain = 4e-6;
+    static constexpr double kYaw = 2e-4;
+    static constexpr double kMetres = 1.5e-3;
+    static constexpr double kTie = 2e-6;
+    static constexpr int64_t kWindowNs = 150'000'000;
+    static constexpr int kFits = 48, kFrames = 8, kVotes = 3;
+
+    struct Fit {
+        double yaw = 0, t[3]{}, tilt = 0;
+    };
+    struct Frame {
+        int count = 0;
+        Fit fits[kFits];
+        Fit matched;
+    };
+
+    static bool agree(const Fit& a, const Fit& b) {
+        return std::fabs(std::remainder(a.yaw - b.yaw, kTau)) < kYaw && std::fabs(a.t[0] - b.t[0]) < kMetres &&
+               std::fabs(a.t[1] - b.t[1]) < kMetres && std::fabs(a.t[2] - b.t[2]) < kMetres;
+    }
+    static void rotation(const float q[4], double r[3][3]) {
+        const double x = q[0], y = q[1], z = q[2], w = q[3];
+        const double n = 2 / (x * x + y * y + z * z + w * w);
+        r[0][0] = 1 - n * (y * y + z * z), r[0][1] = n * (x * y - w * z), r[0][2] = n * (x * z + w * y);
+        r[1][0] = n * (x * y + w * z), r[1][1] = 1 - n * (x * x + z * z), r[1][2] = n * (y * z - w * x);
+        r[2][0] = n * (x * z - w * y), r[2][1] = n * (y * z + w * x), r[2][2] = 1 - n * (x * x + y * y);
+    }
+    // Locks onto the fit of this picture that the most earlier pictures also contain.
+    bool vote(const Frame& now) {
+        int best_votes = 0;
+        double best_tilt = 1;
+        const Fit* best = nullptr;
+        for (int i = 0; i < now.count; ++i) {
+            int votes = 0;
+            for (const Frame& old : frames_)
+                for (int k = 0; k < old.count; ++k)
+                    if (agree(now.fits[i], old.fits[k])) {
+                        ++votes;
+                        break;
+                    }
+            if (votes > best_votes || (votes == best_votes && now.fits[i].tilt < best_tilt))
+                best_votes = votes, best_tilt = now.fits[i].tilt, best = &now.fits[i];
+        }
+        if (best_votes < kVotes) return false;
+        lock_ = *best;
+        known_ = true;
+        return true;
+    }
     // The rendered pose in the headset's tracking space (time_ns is left at 0).
     link::Pose to_raw(const vr::HmdMatrix34_t& rendered) const {
-        const double c = std::cos(yaw_), s = std::sin(yaw_);
+        const double c = std::cos(lock_.yaw), s = std::sin(lock_.yaw);
         double r[3][3];
         for (int j = 0; j < 3; ++j) {  // Ry(yaw)^T * R
             r[0][j] = c * rendered.m[0][j] - s * rendered.m[2][j];
@@ -246,16 +322,18 @@ public:
         const double n = std::sqrt(x * x + y * y + z * z + w * w);
         out.orientation[0] = float(x / n), out.orientation[1] = float(y / n);
         out.orientation[2] = float(z / n), out.orientation[3] = float(w / n);
-        const double px = rendered.m[0][3] - t_[0], pz = rendered.m[2][3] - t_[2];
+        const double px = rendered.m[0][3] - lock_.t[0], pz = rendered.m[2][3] - lock_.t[2];
         out.position[0] = float(c * px - s * pz);
-        out.position[1] = float(rendered.m[1][3] - t_[1]);
+        out.position[1] = float(rendered.m[1][3] - lock_.t[1]);
         out.position[2] = float(s * px + c * pz);
         return out;
     }
 
-private:
-    double yaw_ = 0, t_[3]{};
+    Fit lock_;
     bool known_ = false;
+    int misses_ = 0;
+    Frame frames_[kFrames];
+    int next_ = 0;
 };
 
 // How old a controller sample is, given the age of the head sample in the same message: the

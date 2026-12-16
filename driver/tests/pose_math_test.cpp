@@ -1,6 +1,9 @@
 // Pure checks of the link-to-OpenVR conversions (no SteamVR runtime needed).
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
 
 #include "device/pose_math.h"
 
@@ -118,59 +121,98 @@ int main() {
         CHECK(one.predicted(1, 20'000'000, 1.0).valid);  // no older sample: unchanged
     }
 
+    // The pose echoed with each picture, against a simulated headset that is realistic where it
+    // matters: tracking noise on every sample (a worn headset is never still), jittery arrival,
+    // and a render delay that varies from picture to picture. SteamVR is modelled as handing back
+    // one published sample, turned and shifted into a standing universe.
     {
-        // A standing universe turned 0.7 rad from the headset's space and shifted.
-        const double yaw = 0.7, c = std::cos(yaw), s = std::sin(yaw);
-        auto standing = [&](double head_yaw, double px, double py, double pz) {
-            vr::HmdMatrix34_t m{};
-            const double a = head_yaw + yaw;
-            m.m[0][0] = float(std::cos(a)), m.m[0][2] = float(std::sin(a));
-            m.m[1][1] = 1;
-            m.m[2][0] = float(-std::sin(a)), m.m[2][2] = float(std::cos(a));
-            m.m[0][3] = float(c * px + s * pz + 0.3);
-            m.m[1][3] = float(py + 1.6);
-            m.m[2][3] = float(-s * px + c * pz - 0.2);
-            return m;
+        using ulnk::link::Pose;
+        struct Case {
+            const char* name;
+            double motion;     // 1 is ordinary looking around
+            bool recenter;     // the standing universe changes halfway through
+            double min_exact;  // share of pictures that must carry the very sample
         };
-        ulnk::link::Pose still;
-        still.orientation[1] = float(std::sin(0.1));
-        still.orientation[3] = float(std::cos(0.1));
-        still.position[0] = 0.5f, still.position[1] = 0.1f, still.position[2] = -0.4f;
-        ulnk::device::StandingAlign align;
-        CHECK(!align.known());
-        align.learn(standing(0.2, 0.5, 0.1, -0.4), still);
-        CHECK(align.known());
-        for (double turned : {-2.9, -1.0, 0.0, 1.3, 3.0}) {
-            const auto out = align.to_raw(standing(turned, -0.2, 0.3, 0.9));
-            const double dot = out.orientation[1] * std::sin(turned / 2) + out.orientation[3] * std::cos(turned / 2);
-            CHECK(std::fabs(dot) > 0.99999);
-            CHECK(std::fabs(out.position[0] + 0.2f) < 1e-4f);
-            CHECK(std::fabs(out.position[1] - 0.3f) < 1e-4f);
-            CHECK(std::fabs(out.position[2] - 0.9f) < 1e-4f);
+        const Case cases[] = {{"moving from the start", 1.0, false, 0.99},
+                              {"worn, small sway", 0.06, false, 0.99},
+                              {"worn, looking straight ahead", 0.0, false, 0.99},
+                              {"recenter halfway", 1.0, true, 0.98}};
+        for (const Case& test : cases) {
+            std::mt19937 rng(7);
+            std::normal_distribution<double> noise(0, 1);
+            HeadHistory history;
+            RenderMatch match;
+            struct Sent {
+                int64_t at;
+                Pose pose;
+            };
+            std::vector<Sent> sent;
+            int frames = 0, exact = 0, wrong = 0;
+            int64_t next_frame = 1'000'000'000;
+            for (int64_t now = 700'000'000; now < 40'000'000'000LL; now += 4'000'000 + int64_t(rng() % 2'000'000)) {
+                const double s = double(now) / 1e9, amp = test.motion;
+                const double yaw = amp * (0.7 * std::sin(1.9 * s) + 0.2 * std::sin(5.3 * s)) + 0.0006 * noise(rng);
+                const double pitch = amp * 0.3 * std::sin(2.7 * s + 1) + 0.0006 * noise(rng);
+                const double cy = std::cos(yaw / 2), sy = std::sin(yaw / 2), cp = std::cos(pitch / 2), sp = std::sin(pitch / 2);
+                ulnk::link::HeadEntry head;
+                head.valid = true;
+                Pose& p = head.pose;
+                p.orientation[0] = float(cy * sp), p.orientation[1] = float(sy * cp);
+                p.orientation[2] = float(-sy * sp), p.orientation[3] = float(cy * cp);
+                p.position[0] = float(amp * 0.08 * std::sin(1.3 * s) + 0.0004 * noise(rng));
+                p.position[1] = float(amp * 0.03 * std::sin(2.2 * s) + 0.0004 * noise(rng));
+                p.position[2] = float(amp * 0.06 * std::sin(1.7 * s + 2) + 0.0004 * noise(rng));
+                p.time_ns = now + 5'000'000'000LL;
+                history.push(now, head);
+                sent.push_back({now, p});
+                if (now < next_frame) continue;
+                next_frame += 13'888'889;
+                const int64_t picked = now - 10'000'000 - int64_t(rng() % 22'000'000);
+                size_t k = sent.size() - 1;
+                while (k > 0 && sent[k].at > picked) --k;
+                const Pose& t = sent[k].pose;
+                const bool after = test.recenter && s > 20;
+                const double turn = after ? -1.9 : 0.7;
+                const double shift[3] = {after ? -0.8 : 0.3, 1.6, after ? 0.4 : -0.5};
+                const double x = t.orientation[0], y = t.orientation[1], z = t.orientation[2], w = t.orientation[3];
+                const double r[3][3] = {{1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)},
+                                        {2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)},
+                                        {2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)}};
+                const double c = std::cos(turn), sn = std::sin(turn);
+                vr::HmdMatrix34_t m{};
+                for (int j = 0; j < 3; ++j) {
+                    m.m[0][j] = float(c * r[0][j] + sn * r[2][j]);
+                    m.m[1][j] = float(r[1][j]);
+                    m.m[2][j] = float(-sn * r[0][j] + c * r[2][j]);
+                }
+                m.m[0][3] = float(c * t.position[0] + sn * t.position[2] + shift[0]);
+                m.m[1][3] = float(t.position[1] + shift[1]);
+                m.m[2][3] = float(-sn * t.position[0] + c * t.position[2] + shift[2]);
+                ulnk::link::HeadEntry out;
+                const auto result = match.match(history, m, now, now - 17'888'000, out);
+                ++frames;
+                if (result == RenderMatch::Result::kExact) {
+                    if (out.pose.time_ns == t.time_ns && std::memcmp(out.pose.orientation, t.orientation, sizeof(t.orientation)) == 0 &&
+                        std::memcmp(out.pose.position, t.position, sizeof(t.position)) == 0)
+                        ++exact;
+                    else
+                        ++wrong;
+                }
+            }
+            std::printf("  %-30s %6.2f%% exact, %d of %d wrong\n", test.name, 100.0 * exact / frames, wrong, frames);
+            CHECK(exact >= test.min_exact * frames);
+            CHECK(wrong <= frames / 200);
         }
     }
     {
-        ulnk::device::HeadHistory turning, resting;
-        for (int i = 0; i < 50; ++i) {
-            ulnk::link::HeadEntry e;
-            e.valid = true;
-            e.pose.time_ns = 1000 + i;
-            resting.push(int64_t(i) * 4'000'000, e);
-            e.pose.orientation[1] = float(std::sin(i * 0.01));
-            e.pose.orientation[3] = float(std::cos(i * 0.01));
-            turning.push(int64_t(i) * 4'000'000, e);
-        }
-        const int64_t now = 49 * 4'000'000;
-        CHECK(resting.still(now, 150'000'000));
-        CHECK(!turning.still(now, 150'000'000));
-        const float q[4] = {0, float(std::sin(0.30)), 0, float(std::cos(0.30))};
-        int64_t t = 0;
-        CHECK(turning.time_of(q, now, 36 * 4'000'000, t));
-        CHECK(t == 1030);  // the sample with that rotation, not the one at the expected time
-        const float same[4] = {0, 0, 0, 1};
-        CHECK(resting.time_of(same, now, 40 * 4'000'000, t));
-        CHECK(t == 1040);  // all equal: the one closest to the expected time
-        CHECK(!resting.time_of(same, now + 1'000'000'000, now, t));  // nothing recent
+        // Nothing recent to match against: no answer rather than a stale one.
+        HeadHistory empty;
+        RenderMatch match;
+        vr::HmdMatrix34_t m{};
+        m.m[0][0] = m.m[1][1] = m.m[2][2] = 1;
+        ulnk::link::HeadEntry out;
+        CHECK(match.match(empty, m, 1'000'000'000, 990'000'000, out) == RenderMatch::Result::kNone);
+        CHECK(!match.known());
     }
 
     {
