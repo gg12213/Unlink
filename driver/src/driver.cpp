@@ -359,7 +359,9 @@ public:
         // using the velocities given here, so noisy or too-large velocities overshoot. All of these
         // can be tuned in the driver settings; 0 gain turns prediction off.
         controller_gain_ = setting_float("controller_prediction_gain", 0.8f, 0.f, 2.f);
-        head_gain_ = setting_float("head_prediction_gain", 0.f, 0.f, 2.f);
+        // Deliberately not the old "head_prediction_gain" key: an earlier tuning panel saved that
+        // one into people's SteamVR settings, where it overrode the default and shook the head.
+        head_gain_ = setting_float("head_prediction", 0.f, 0.f, 2.f);
         age_compensation_ = setting_float("pose_age_compensation", 1.0f, 0.f, 1.f);
         const double alpha = setting_float("velocity_smoothing", 0.4f, 0.05f, 1.f);
         head_motion_.set_alpha(alpha);
@@ -476,6 +478,21 @@ private:
     }
 
     // Raises the tracking origin from eye level to the floor and adds velocities for prediction.
+    vr::DriverPose_t shape_controller(const ControllerEntry& c, const ulnk::link::TrackingMsg& t, int64_t held,
+                                      double pitch, dev::Motion& motion) {
+        auto pose = shape(dev::to_driver_pose(c.pose, c.pose_valid, dev::controller_age_ns(t.age_ns, t.head, c), held, pitch),
+                          motion, c.pose.time_ns, c.pose_valid, controller_gain_);
+        if (c.pose_valid && c.velocity_valid) {
+            // The headset's own velocities. Differencing positions is far noisier, the left
+            // controller's especially.
+            for (int i = 0; i < 3; ++i) {
+                pose.vecVelocity[i] = double(c.linear[i]) * controller_gain_;
+                pose.vecAngularVelocity[i] = double(c.angular[i]) * controller_gain_;
+            }
+        }
+        return pose;
+    }
+
     vr::DriverPose_t shape(vr::DriverPose_t pose, dev::Motion& motion, int64_t time_ns, bool valid, float gain) {
         if (!valid) {
             motion.reset();
@@ -511,6 +528,7 @@ private:
         HANDLE tick = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         uint32_t last_sequence = 0;
         bool have = false, lost = true;
+        uint64_t lost_at = 0;
         while (running_.load()) {
             const LinkSnapshot snap = link_.snapshot();
             if (floor_from_headset_ && snap.floor_revision != floor_seen_) {
@@ -525,6 +543,12 @@ private:
             const uint64_t now = steady_ns();
             const bool fresh = snap.have_tracking && now - snap.received_ns <= kStaleNs;
             if (fresh && (!have || snap.tracking.sequence != last_sequence)) {
+                if (lost && lost_at) {
+                    char line[96];
+                    std::snprintf(line, sizeof(line), "Unlink tracking restored after %.1f s.", double(now - lost_at) / 1e9 + double(kStaleNs) / 1e9);
+                    log(line);
+                    lost_at = 0;
+                }
                 have = true;
                 last_sequence = snap.tracking.sequence;
                 lost = false;
@@ -542,8 +566,8 @@ private:
                     history_.push(int64_t(steady_ns()), t.head);
                     pose_age_ms_.store(float(double(t.age_ns + held) / 1e6));
                 }
-                left_.Publish(shape(dev::to_driver_pose(t.left.pose, t.left.pose_valid, t.age_ns, held, left_.pitch()), left_motion_, t.left.pose.time_ns, t.left.pose_valid, controller_gain_));
-                right_.Publish(shape(dev::to_driver_pose(t.right.pose, t.right.pose_valid, t.age_ns, held, right_.pitch()), right_motion_, t.right.pose.time_ns, t.right.pose_valid, controller_gain_));
+                left_.Publish(shape_controller(t.left, t, held, left_.pitch(), left_motion_));
+                right_.Publish(shape_controller(t.right, t, held, right_.pitch(), right_motion_));
                 if (t.left.input_valid) left_.update_input(t.left); else left_.release_input();
                 if (t.right.input_valid) right_.update_input(t.right); else right_.release_input();
                 // The Meta button shows or hides the performance panel (on its press, not release).
@@ -552,6 +576,7 @@ private:
                 meta_was_down_ = meta;
             } else if (!fresh && !lost) {
                 lost = true;
+                lost_at = now;
                 have = false;
                 head_motion_.reset();
                 left_motion_.reset();

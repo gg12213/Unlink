@@ -181,6 +181,7 @@ fn tracking_and_state_reach_the_driver_and_haptics_are_counted() {
     let mut driver = Driver::connect(&d);
     driver.recv_until(|m| matches!(m, Message::Welcome { .. }));
     let snapshot = Tracking {
+        velocities: [None; 2],
         sequence: 5,
         age_ns: 3,
         head: Some(pose(7)),

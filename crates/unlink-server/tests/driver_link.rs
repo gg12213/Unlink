@@ -90,6 +90,7 @@ fn event(link: &DriverLink) -> LinkEvent {
 
 fn tracking(sequence: u32) -> Message {
     Message::Tracking(Tracking {
+        velocities: [None; 2],
         sequence,
         age_ns: 1,
         head: Some(Pose {

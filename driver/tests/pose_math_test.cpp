@@ -165,12 +165,27 @@ int main() {
         CHECK(!turning.still(now, 150'000'000));
         const float q[4] = {0, float(std::sin(0.30)), 0, float(std::cos(0.30))};
         int64_t t = 0;
-        CHECK(turning.time_of(q, now, now, t));
-        CHECK(t == 1030);  // the sample with that rotation, whatever time was expected
+        CHECK(turning.time_of(q, now, 36 * 4'000'000, t));
+        CHECK(t == 1030);  // the sample with that rotation, not the one at the expected time
         const float same[4] = {0, 0, 0, 1};
         CHECK(resting.time_of(same, now, 40 * 4'000'000, t));
         CHECK(t == 1040);  // all equal: the one closest to the expected time
         CHECK(!resting.time_of(same, now + 1'000'000'000, now, t));  // nothing recent
+    }
+
+    {
+        ulnk::link::HeadEntry head;
+        head.valid = true;
+        head.pose.time_ns = 100'000'000;
+        ulnk::link::ControllerEntry c;
+        c.pose_valid = true;
+        c.pose.time_ns = 96'000'000;
+        CHECK(ulnk::device::controller_age_ns(5'000'000, head, c) == 9'000'000);
+        c.pose_valid = false;
+        CHECK(ulnk::device::controller_age_ns(5'000'000, head, c) == 5'000'000);
+        c.pose_valid = true;
+        c.pose.time_ns = -900'000'000;
+        CHECK(ulnk::device::controller_age_ns(0, head, c) == 100'000'000);
     }
 
     return failures == 0 ? 0 : 1;

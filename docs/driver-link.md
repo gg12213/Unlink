@@ -108,6 +108,10 @@ headset's raw bits; the driver maps the known ones to OpenVR components and igno
 The Meta (system) button is not mapped and is deliberately not exposed to SteamVR; it stays
 available as a raw bit for a future debug menu.
 
+`Tracking` may end with a 56-byte tail: for each hand (left, right) a flags u32 (bit 0 = present) and
+six f32, the velocity the headset reports for that controller (angular x y z in rad/s, then linear
+x y z in m/s, tracking space). The tail is omitted when neither hand has one.
+
 The server sends `Tracking` at most every 4 ms and only the latest state (never a backlog), and
 sends `Status` on every change. `KeyframeRequest` asks the driver to emit a keyframe next.
 

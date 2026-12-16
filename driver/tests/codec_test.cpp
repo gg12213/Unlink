@@ -61,6 +61,27 @@ static std::vector<uint8_t> tracking_bytes() {
 }
 
 int main() {
+    {
+        // A Tracking message with the optional velocity tail: left present, right absent.
+        std::vector<uint8_t> b = detail::start(Type::Tracking, 240);
+        detail::u32(b, 7);
+        detail::u32(b, 0);
+        detail::u64(b, 0);
+        detail::head(b, HeadEntry{});
+        b.resize(8 + 184, 0);
+        detail::u32(b, 1);
+        for (float v : {1.f, 2.f, 3.f, 4.f, 5.f, 6.f}) detail::f32(b, v);
+        b.resize(8 + 240, 0);
+        b = detail::finish(std::move(b));
+        Decoder d;
+        d.push(b.data(), b.size());
+        Message m;
+        if (!d.next(m) || m.kind != Kind::Tracking || !m.tracking.left.velocity_valid ||
+            m.tracking.right.velocity_valid || m.tracking.left.angular[2] != 3.f || m.tracking.left.linear[0] != 4.f) {
+            std::puts("velocity tail failed");
+            return 1;
+        }
+    }
     const uint8_t token[kTokenLen] = {'0', '1', '2', '3', '4', '5', '6', '7',
                                       '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
     CHECK(hex(encode_hello(token, 0x0A0B0C0D)) ==

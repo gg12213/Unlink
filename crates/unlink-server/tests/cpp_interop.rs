@@ -70,6 +70,7 @@ fn the_cpp_client_speaks_the_same_protocol() {
     );
 
     assert!(link.send(Message::Tracking(Tracking {
+        velocities: [None; 2],
         sequence: 1,
         age_ns: 1,
         head: Some(Pose {

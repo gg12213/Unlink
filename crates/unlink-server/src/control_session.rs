@@ -657,6 +657,7 @@ impl ControlSession {
         let head = poses.head.as_ref().map(pose);
         let age_ns = head.map_or(0, |h| (now as i64).saturating_add(offset) - h.time_ns);
         let snapshot = link::Tracking {
+            velocities: poses.velocities,
             sequence: self.tracking_seq,
             age_ns,
             head,

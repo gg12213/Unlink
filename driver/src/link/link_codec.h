@@ -53,6 +53,9 @@ struct ControllerEntry {
     uint32_t pressed = 0;
     uint32_t touched = 0;
     float trigger = 0, grip = 0, stick_x = 0, stick_y = 0;
+    // As the headset reports them, in its tracking space; only from a server that sends them.
+    bool velocity_valid = false;
+    float angular[3]{}, linear[3]{};
 };
 
 struct TrackingMsg {
@@ -308,6 +311,15 @@ private:
                rdf(p + 60, c.stick_y);
     }
 
+    static bool rd_velocity(const uint8_t* p, ControllerEntry& c) {
+        const uint32_t flags = rd32(p);
+        if (flags & ~1u) return false;
+        c.velocity_valid = (flags & 1u) != 0;
+        for (int i = 0; i < 3; ++i)
+            if (!rdf(p + 4 + 4 * i, c.angular[i]) || !rdf(p + 16 + 4 * i, c.linear[i])) return false;
+        return true;
+    }
+
     static bool parse(uint16_t type, const uint8_t* b, size_t n, Message& out) {
         switch (Type(type)) {
         case Type::Welcome:
@@ -364,9 +376,11 @@ private:
             out.kind = Kind::Bye;
             return true;
         case Type::Tracking: {
-            if (n != 184 || rd32(b + 4) != 0) return false;
+            if ((n != 184 && n != 240) || rd32(b + 4) != 0) return false;
             out.kind = Kind::Tracking;
+            out.tracking = TrackingMsg{};
             TrackingMsg& t = out.tracking;
+            if (n == 240 && !(rd_velocity(b + 184, t.left) && rd_velocity(b + 212, t.right))) return false;
             t.sequence = rd32(b);
             t.age_ns = int64_t(rd64(b + 8));
             return rd_head(b + 16, t.head) && rd_controller(b + 56, t.left) &&

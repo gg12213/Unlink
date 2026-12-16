@@ -85,6 +85,9 @@ pub struct Tracking {
     pub head: Option<Pose>,
     pub left: Controller,
     pub right: Controller,
+    /// Controller velocities as the headset reports them (left, right): angular x y z, then
+    /// linear x y z. Appended to the message only when at least one is present.
+    pub velocities: [Option<[f32; 6]>; 2],
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -340,6 +343,14 @@ impl Message {
                 put_head(&mut w, &t.head);
                 put_controller(&mut w, &t.left);
                 put_controller(&mut w, &t.right);
+                if t.velocities.iter().any(Option::is_some) {
+                    for v in &t.velocities {
+                        w.u32(u32::from(v.is_some()));
+                        for x in v.unwrap_or_default() {
+                            w.f32(x);
+                        }
+                    }
+                }
                 T_TRACKING
             }
             Message::Status(s) => {
@@ -392,6 +403,9 @@ const FRAME_FIXED: usize = 8 + 4 + 4 + POSE_LEN + 4;
 struct R<'a>(&'a [u8]);
 
 impl R<'_> {
+    fn remaining(&self) -> usize {
+        self.0.len()
+    }
     fn take<const N: usize>(&mut self) -> Result<[u8; N], ProtoError> {
         if self.0.len() < N {
             return Err(invalid("message shorter than its type requires"));
@@ -448,6 +462,18 @@ impl R<'_> {
             _ => Err(invalid("unknown pose flags")),
         }
     }
+    fn velocity(&mut self) -> Result<Option<[f32; 6]>, ProtoError> {
+        let flags = self.u32()?;
+        if flags & !1 != 0 {
+            return Err(invalid("unknown velocity flags"));
+        }
+        let mut v = [0f32; 6];
+        for x in &mut v {
+            *x = self.f32()?;
+        }
+        Ok((flags & 1 != 0).then_some(v))
+    }
+
     fn controller(&mut self) -> Result<Controller, ProtoError> {
         let flags = self.u32()?;
         if flags & !3 != 0 {
@@ -591,6 +617,11 @@ pub fn decode_body(ty: u16, body: &[u8]) -> Result<Message, ProtoError> {
                 head: r.head()?,
                 left: r.controller()?,
                 right: r.controller()?,
+                velocities: if r.remaining() == 0 {
+                    [None; 2]
+                } else {
+                    [r.velocity()?, r.velocity()?]
+                },
             })
         }
         T_STATUS => {
@@ -682,8 +713,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn controller_velocities_are_an_optional_tail() {
+        let plain = Message::Tracking(tracking()).encode().unwrap();
+        let mut t = tracking();
+        t.velocities = [Some([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), None];
+        let with = Message::Tracking(t.clone()).encode().unwrap();
+        assert_eq!(plain.len(), 8 + 184);
+        assert_eq!(with.len(), plain.len() + 56);
+        for (bytes, want) in [(plain, tracking()), (with, t)] {
+            let mut d = Decoder::new();
+            d.push(&bytes);
+            assert_eq!(d.next_message().unwrap(), Some(Message::Tracking(want)));
+        }
+    }
+
     fn tracking() -> Tracking {
         Tracking {
+            velocities: [None; 2],
             sequence: 9,
             age_ns: -5,
             head: Some(pose(1.0)),

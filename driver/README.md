@@ -54,7 +54,7 @@ Edit `resources/settings/default.vrsettings` in the installed driver folder (res
 |---|---|---|
 | `floor_offset_m` | 1.6 | Height added to every pose until the headset reports where its floor is (or always, when `floor_from_headset` is 0). Set it to your eye height. |
 | `floor_from_headset` | 1 | Use the floor height the headset reports at the start of a session instead of `floor_offset_m`. Needs the server's boundary request (`--floor`), which is not verified on a headset. |
-| `controller_prediction_gain`, `head_prediction_gain` | 0.8, 0 | Scale on the velocities SteamVR extrapolates with. 0 turns prediction off. The head is 0 on purpose: SteamVR then renders with exactly a pose the driver published, which can be echoed back to the headset precisely (this is how ALVR keeps head tracking steady). A head gain above 0 makes the echoed pose approximate and the picture swim. |
+| `controller_prediction_gain`, `head_prediction` | 0.8, 0 | Scale on the velocities SteamVR extrapolates with. Controllers use the velocities the headset reports. 0 turns prediction off; the head is 0 on purpose. (The old `head_prediction_gain` key is ignored: an earlier tuning panel saved it into SteamVR settings.) |
 | `velocity_smoothing` | 0.4 | 0.05 to 1: how fast the velocity estimate follows new samples (lower is smoother). |
 | `pose_age_compensation` | 1.0 | 0 to 1: how much of a sample's age SteamVR is told to extrapolate over. |
 | `intra_only` | 0 | 1: every picture a keyframe (the safe, low-quality mode that was verified first). 0: predicted pictures, far more efficient; this ran on the headset at 3840x2080 without being reported broken. |

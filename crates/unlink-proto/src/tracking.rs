@@ -76,6 +76,18 @@ pub struct Poses {
     pub head: Option<Pose>,
     /// `(device, pose)` with device 0 = left, 1 = right.
     pub controllers: Vec<(u8, Pose)>,
+    /// Per hand (left, right): the velocity the headset reports with the pose, as angular x y z
+    /// (rad/s) then linear x y z (m/s), both in tracking space. These are the pose struct's first
+    /// six floats; in an official-client capture they match the derivative of the poses (angular
+    /// correlation 0.998+), while differencing the left controller's positions is far noisier.
+    pub velocities: [Option<[f32; 6]>; 2],
+}
+
+fn velocity_from(s: StructReader<'_>) -> Option<[f32; 6]> {
+    let v = [0, 4, 8, 12, 16, 20].map(|at| s.f32_at(at));
+    v.iter()
+        .all(|x| x.is_finite() && x.abs() < 200.0)
+        .then_some(v)
 }
 
 fn pose_from(s: StructReader<'_>) -> Option<Pose> {
@@ -115,18 +127,27 @@ pub fn decode_poses(segment: &[u8]) -> Result<Poses, ProtoError> {
     }
     let head = root.struct_ptr(1)?.and_then(pose_from);
     let mut controllers = Vec::new();
+    let mut velocities = [None; 2];
     if let Some(list) = root.struct_list_ptr(0)? {
         for entry in list {
             let device = entry.u32_at(0);
             if device > 1 || entry.data_words() < 1 {
                 continue;
             }
-            if let Some(pose) = entry.struct_ptr(0)?.and_then(pose_from) {
+            let Some(s) = entry.struct_ptr(0)? else {
+                continue;
+            };
+            if let Some(pose) = pose_from(s) {
                 controllers.push((device as u8, pose));
+                velocities[device as usize] = velocity_from(s);
             }
         }
     }
-    Ok(Poses { head, controllers })
+    Ok(Poses {
+        head,
+        controllers,
+        velocities,
+    })
 }
 
 /// One controller's input state from topic `0x23`, as sent on the wire.
@@ -292,7 +313,10 @@ mod tests {
     fn head_and_controller_poses_decode_and_invalid_ones_are_dropped() {
         let q = [0.0, 0.0, 0.0, 1.0];
         let head = pose_bytes(q, [1.0, 2.0, 3.0], 5_000);
-        let left = pose_bytes([0.0, 0.0, 0.0, 1.04], [0.5, 0.0, 0.0], 6_000);
+        let mut left = pose_bytes([0.0, 0.0, 0.0, 1.04], [0.5, 0.0, 0.0], 6_000);
+        for (i, v) in [1.0f32, 2.0, 3.0, -0.5, 0.25, 0.75].iter().enumerate() {
+            left[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
         let p = decode_poses(&pose_segment(head, left)).unwrap();
         assert_eq!(p.head.unwrap().position, [1.0, 2.0, 3.0]);
         assert_eq!(p.head.unwrap().timestamp_ns, 5_000);
@@ -300,6 +324,10 @@ mod tests {
         let (dev, pose) = p.controllers[0];
         assert_eq!(dev, 0);
         assert_eq!(pose.orientation, [0.0, 0.0, 0.0, 1.0], "normalised");
+        assert_eq!(
+            p.velocities,
+            [Some([1.0, 2.0, 3.0, -0.5, 0.25, 0.75]), None]
+        );
 
         let bad = pose_bytes([0.0, 0.0, 0.0, 3.0], [f32::NAN, 0.0, 0.0], 0);
         let p = decode_poses(&pose_segment(bad.clone(), bad)).unwrap();

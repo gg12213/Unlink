@@ -147,6 +147,9 @@ public:
         for (size_t i = 0; i < count_; ++i) {
             const Item& e = entries_[(next_ + kSize - 1 - i) % kSize];
             if (!e.head.valid || now_ns - e.time_ns > 250'000'000) continue;
+            // A turning head passes the same orientation more than once; only samples from around
+            // the render time can be this picture's.
+            if (e.time_ns < expected_ns - 60'000'000) continue;
             double dot = 0;
             for (int k = 0; k < 4; ++k) dot += double(e.head.pose.orientation[k]) * orientation[k];
             const double d = 1 - std::fabs(dot);
@@ -200,12 +203,18 @@ public:
     void learn(const vr::HmdMatrix34_t& rendered, const link::Pose& raw) {
         const double x = raw.orientation[0], y = raw.orientation[1], z = raw.orientation[2], w = raw.orientation[3];
         const double raw_yaw = std::atan2(2 * (x * z + w * y), 1 - 2 * (x * x + y * y));
-        yaw_ = std::atan2(double(rendered.m[0][2]), double(rendered.m[2][2])) - raw_yaw;
-        const double c = std::cos(yaw_), s = std::sin(yaw_);
+        const double yaw = std::atan2(double(rendered.m[0][2]), double(rendered.m[2][2])) - raw_yaw;
+        const double c = std::cos(yaw), s = std::sin(yaw);
         const float* p = raw.position;
-        t_[0] = rendered.m[0][3] - (c * p[0] + s * p[2]);
-        t_[1] = rendered.m[1][3] - p[1];
-        t_[2] = rendered.m[2][3] - (-s * p[0] + c * p[2]);
+        const double t[3] = {rendered.m[0][3] - (c * p[0] + s * p[2]), rendered.m[1][3] - double(p[1]),
+                             rendered.m[2][3] - (-s * p[0] + c * p[2])};
+        // Keep the current answer unless the difference is real: relearning the leftovers of
+        // head micro-motion every frame would itself shake the picture.
+        if (known_ && std::fabs(std::remainder(yaw - yaw_, 6.283185307179586)) < 0.004 &&
+            std::fabs(t[0] - t_[0]) < 0.01 && std::fabs(t[1] - t_[1]) < 0.01 && std::fabs(t[2] - t_[2]) < 0.01)
+            return;
+        yaw_ = yaw;
+        for (int i = 0; i < 3; ++i) t_[i] = t[i];
         known_ = true;
     }
     bool known() const { return known_; }
@@ -248,6 +257,17 @@ private:
     double yaw_ = 0, t_[3]{};
     bool known_ = false;
 };
+
+// How old a controller sample is, given the age of the head sample in the same message: the
+// headset samples its controllers a few milliseconds before the head.
+inline int64_t controller_age_ns(int64_t head_age_ns, const link::HeadEntry& head,
+                                 const link::ControllerEntry& c) {
+    if (!head.valid || !c.pose_valid) return head_age_ns;
+    int64_t behind = head.pose.time_ns - c.pose.time_ns;
+    if (behind < -50'000'000) behind = -50'000'000;
+    if (behind > 100'000'000) behind = 100'000'000;
+    return head_age_ns + behind;
+}
 
 // Velocity estimates from consecutive samples, so SteamVR can predict forward to the moment a
 // frame is shown instead of drawing the last sample (which feels smoothed and late). Light
