@@ -10,6 +10,7 @@ pub mod audio_mic;
 pub mod audio_system;
 pub mod cli;
 pub mod commands;
+pub mod console;
 pub mod control_session;
 pub mod correlator;
 pub mod discovery;
@@ -47,7 +48,8 @@ pub fn main_entry() -> ExitCode {
     init_logging(cli.log_level);
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
-    commands::run(&cli.command, &mut stdout.lock(), &mut stderr.lock())
+    let mut out = console::Detached::new(stdout);
+    commands::run(&cli.command, &mut out, &mut stderr.lock())
 }
 
 /// Logs go to stderr only; nothing is written to disk. The default level is

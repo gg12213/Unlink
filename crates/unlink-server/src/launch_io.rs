@@ -7,10 +7,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
-use std::net::{Shutdown, TcpListener};
-use std::sync::Arc;
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::control_session::{ControlSession, Failure, Notice, Output, Timeouts};
@@ -31,7 +31,88 @@ const SUMMARY_EVERY_MS: u64 = 5_000;
 /// as a slow write instead, which the session can react to by dropping old pictures.
 const SEND_BUFFER_BYTES: usize = 384 * 1024;
 /// A write that takes this long means the headset's socket was full.
-const WRITE_STALL: Duration = Duration::from_millis(25);
+const WRITE_STALL: Duration = Duration::from_millis(60);
+/// How often a continuing stall is reported (each report drops the waiting pictures).
+const STALL_REPORT_EVERY: Duration = Duration::from_millis(250);
+/// More than this waiting to be written also counts as a stall.
+const BACKLOG_STALL_BYTES: usize = 768 * 1024;
+/// More than this waiting means the headset is gone for practical purposes: end the session.
+const BACKLOG_LIMIT_BYTES: usize = 32 * 1024 * 1024;
+/// Silence from the headset longer than this is reported on stderr.
+const SILENCE_REPORT: Duration = Duration::from_secs(2);
+
+/// Writes to the headset on its own thread. A Wi-Fi drop can block a TCP write for tens of
+/// seconds; on the session loop that would also stop tracking, clock replies and everything
+/// else the loop does.
+struct Writer {
+    tx: Sender<Vec<u8>>,
+    state: Arc<Mutex<WriterState>>,
+}
+
+#[derive(Default)]
+struct WriterState {
+    queued: usize,
+    /// When the write now in progress began.
+    writing_since: Option<Instant>,
+    /// The longest finished write not yet reported.
+    slowest: Duration,
+    failed: bool,
+}
+
+impl Writer {
+    fn start(mut stream: TcpStream, wake: Sender<NetEvent>) -> Self {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let state = Arc::new(Mutex::new(WriterState::default()));
+        let shared = Arc::clone(&state);
+        std::thread::spawn(move || {
+            let lock = || shared.lock().unwrap_or_else(|p| p.into_inner());
+            while let Ok(bytes) = rx.recv() {
+                let started = Instant::now();
+                lock().writing_since = Some(started);
+                let ok = stream.write_all(&bytes).is_ok();
+                let mut s = lock();
+                s.writing_since = None;
+                s.queued = s.queued.saturating_sub(bytes.len());
+                s.slowest = s.slowest.max(started.elapsed());
+                if !ok {
+                    s.failed = true;
+                    drop(s);
+                    let _ = wake.send(NetEvent::Wake);
+                    return;
+                }
+            }
+        });
+        Self { tx, state }
+    }
+
+    /// Queue bytes without blocking. `false` once the socket has failed or is hopelessly behind.
+    fn send(&self, bytes: Vec<u8>) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if s.failed || s.queued > BACKLOG_LIMIT_BYTES {
+            return false;
+        }
+        s.queued += bytes.len();
+        drop(s);
+        self.tx.send(bytes).is_ok()
+    }
+
+    fn failed(&self) -> bool {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).failed
+    }
+
+    /// How long writing has been stuck, if it is (or just was) stuck.
+    fn stall(&self) -> Option<Duration> {
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let current = s.writing_since.map_or(Duration::ZERO, |t| t.elapsed());
+        let worst = current.max(std::mem::take(&mut s.slowest));
+        (worst >= WRITE_STALL || s.queued > BACKLOG_STALL_BYTES).then_some(worst)
+    }
+}
+
+/// Print a diagnostic without risking the session loop: a console can block its writers.
+fn report(line: String) {
+    std::thread::spawn(move || eprintln!("{line}"));
+}
 
 #[derive(Debug)]
 pub enum LaunchOutcome {
@@ -44,6 +125,10 @@ struct Active {
     client: u64,
     server: u64,
     session: ControlSession,
+    writer: Option<Writer>,
+    last_data: Instant,
+    silence_reported: bool,
+    last_stall_report: Option<Instant>,
 }
 
 /// Serve launch connections on `listener` until the session ends or `Cancel` arrives.
@@ -123,6 +208,16 @@ pub fn run_launch(
             }
             Some(NetEvent::Data(id, bytes)) => {
                 tracing::trace!(socket = id, len = bytes.len(), "launch bytes received");
+                if let Some(a) = active.as_mut().filter(|a| a.client == id) {
+                    if a.silence_reported {
+                        report(format!(
+                            "Network: the headset is sending again after {:.1} s.",
+                            a.last_data.elapsed().as_secs_f32()
+                        ));
+                        a.silence_reported = false;
+                    }
+                    a.last_data = Instant::now();
+                }
                 if active.as_ref().is_some_and(|a| a.client == id) {
                     out = active.as_mut().map(|a| a.session.on_bytes(t_ns, &bytes));
                 } else if let Some(c) = conns.get_mut(&id) {
@@ -166,26 +261,40 @@ pub fn run_launch(
             Some(NetEvent::Cancel) => outcome = Some(LaunchOutcome::Cancelled),
         }
 
-        if let (Some(mut out), Some(a)) = (out, active.as_mut()) {
-            if !out.to_peer.is_empty() {
-                let started = Instant::now();
-                let write = conns
-                    .get_mut(&a.server)
-                    .map(|c| c.stream.write_all(&out.to_peer));
-                let blocked = started.elapsed();
-                if blocked >= WRITE_STALL && matches!(write, Some(Ok(()))) {
+        if let Some(a) = active.as_mut() {
+            let silent = a.last_data.elapsed();
+            if silent >= SILENCE_REPORT && !a.silence_reported && !a.session.is_finished() {
+                a.silence_reported = true;
+                report(
+                    "Network: nothing has arrived from the headset for 2 s (a Wi-Fi drop, or the headset went to sleep)."
+                        .into(),
+                );
+            }
+            let mut out = out.unwrap_or_default();
+            if let Some(w) = &a.writer {
+                let due = a
+                    .last_stall_report
+                    .is_none_or(|t| t.elapsed() >= STALL_REPORT_EVERY);
+                if let Some(blocked) = due.then(|| w.stall()).flatten() {
+                    a.last_stall_report = Some(Instant::now());
                     out.notices.push(Notice::WriteStalled {
                         ms: u32::try_from(blocked.as_millis()).unwrap_or(u32::MAX),
                     });
                 }
-                tracing::trace!(
-                    len = out.to_peer.len(),
-                    ok = matches!(write, Some(Ok(()))),
-                    "wrote to launch server socket"
-                );
-                if !matches!(write, Some(Ok(()))) && !a.session.is_finished() {
-                    out.notices.extend(a.session.peer_closed(t_ns).notices);
-                }
+            }
+            if a.writer.is_none() && !out.to_peer.is_empty() {
+                a.writer = conns
+                    .get(&a.server)
+                    .and_then(|c| c.stream.try_clone().ok())
+                    .map(|s| Writer::start(s, tx.clone()));
+            }
+            let ok = match &a.writer {
+                Some(w) if !out.to_peer.is_empty() => w.send(std::mem::take(&mut out.to_peer)),
+                Some(w) => !w.failed(),
+                None => out.to_peer.is_empty(),
+            };
+            if !ok && !a.session.is_finished() {
+                out.notices.extend(a.session.peer_closed(t_ns).notices);
             }
             for n in &out.notices {
                 on_notice(n);
@@ -205,6 +314,16 @@ pub fn run_launch(
         }
     }
 
+    // Give bytes already queued for the headset a moment to leave before the sockets close.
+    if let Some(w) = active.as_ref().and_then(|a| a.writer.as_ref()) {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline && !w.failed() {
+            if w.state.lock().unwrap_or_else(|p| p.into_inner()).queued == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     stop.store(true, Ordering::Relaxed);
     for c in conns.values() {
         let _ = c.stream.shutdown(Shutdown::Both);
@@ -248,6 +367,36 @@ fn start_session(
         client,
         server,
         session,
+        writer: None,
+        last_data: Instant::now(),
+        silence_reported: false,
+        last_stall_report: None,
     });
     Some(out)
+}
+
+#[cfg(test)]
+mod writer_tests {
+    use super::*;
+
+    /// A peer that never reads fills the socket; queuing must still return at once and the
+    /// stall must become visible.
+    #[test]
+    fn a_blocked_socket_does_not_block_the_caller_and_is_reported() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let out = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        let _ = socket2::SockRef::from(&out).set_send_buffer_size(16 * 1024);
+        let _ = socket2::SockRef::from(&peer).set_recv_buffer_size(16 * 1024);
+        let (wake, _events) = mpsc::channel();
+        let writer = Writer::start(out, wake);
+        let started = Instant::now();
+        for _ in 0..16 {
+            assert!(writer.send(vec![0u8; 256 * 1024]));
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+        std::thread::sleep(WRITE_STALL * 3);
+        assert!(writer.stall().is_some());
+        drop(peer);
+    }
 }
