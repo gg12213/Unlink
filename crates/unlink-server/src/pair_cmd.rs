@@ -123,7 +123,7 @@ struct Context {
     refresh_hz: u32,
     floor: bool,
     tone: bool,
-    audio: Option<crate::audio_capture::Capture>,
+    audio: Option<std::sync::Mutex<crate::audio_system::AudioSetup>>,
     show_tracking: bool,
 }
 
@@ -145,7 +145,10 @@ impl Source {
         fps: u32,
         refresh_hz: u32,
         tone: bool,
-        audio: Option<crate::control_session::AudioSource>,
+        (audio, mic): (
+            Option<crate::control_session::AudioSource>,
+            Option<crate::audio_mic::MicSink>,
+        ),
         floor: bool,
     ) -> Media {
         let key = unlink_proto::media::media_key(secret);
@@ -157,6 +160,7 @@ impl Source {
                 refresh_hz,
                 haptics: None,
                 audio,
+                mic,
                 floor,
                 tone,
             },
@@ -167,6 +171,7 @@ impl Source {
                 refresh_hz,
                 haptics: None,
                 audio,
+                mic,
                 floor,
                 tone,
             },
@@ -177,6 +182,7 @@ impl Source {
                 refresh_hz,
                 haptics: Some(crate::control_session::HapticSource(feed.haptic_source())),
                 audio,
+                mic,
                 floor,
                 tone,
             },
@@ -187,6 +193,7 @@ impl Source {
                 refresh_hz,
                 haptics: None,
                 audio,
+                mic,
                 floor,
                 tone,
             },
@@ -318,14 +325,12 @@ fn serve_all(mode: Mode, opts: &SessionArgs, out: &mut impl Write) -> Result<u8,
     let _ = out.flush();
 
     let audio = if opts.audio {
-        match crate::audio_capture::Capture::start() {
-            Ok(c) => {
-                let _ = writeln!(
-                    out,
-                    "Audio: capturing the default output device ({}).",
-                    c.description()
-                );
-                Some(c)
+        match crate::audio_system::AudioSetup::start(!opts.no_mic, opts.pc_speakers) {
+            Ok(a) => {
+                for line in &a.messages {
+                    let _ = writeln!(out, "{line}");
+                }
+                Some(std::sync::Mutex::new(a))
             }
             Err(e) => {
                 let _ = writeln!(out, "error: {e}");
@@ -504,9 +509,13 @@ fn attempt(ctx: &Context, mode: Mode, out: &mut impl Write) -> Result<Attempt, S
                     ctx.fps,
                     ctx.refresh_hz,
                     ctx.tone,
-                    ctx.audio
-                        .as_ref()
-                        .map(|c| crate::control_session::AudioSource(c.source())),
+                    ctx.audio.as_ref().map_or((None, None), |a| {
+                        let a = lock_audio(a);
+                        (
+                            Some(crate::control_session::AudioSource(a.capture.source())),
+                            a.mic.as_ref().map(crate::audio_mic::MicOutput::sink),
+                        )
+                    }),
                     ctx.floor,
                 )
             });
@@ -519,9 +528,13 @@ fn attempt(ctx: &Context, mode: Mode, out: &mut impl Write) -> Result<Attempt, S
                     Some(Source::Driver(f)) => Some(f),
                     _ => None,
                 },
+                ctx.audio.as_ref(),
                 ctx.show_tracking,
                 out,
             );
+            if let Some(a) = &ctx.audio {
+                lock_audio(a).disconnected();
+            }
             // Held open until the launch session ends: the headset closes its side as soon as
             // ours does, and then no longer offers Launch.
             for s in &held {
@@ -554,14 +567,22 @@ fn attempt(ctx: &Context, mode: Mode, out: &mut impl Write) -> Result<Attempt, S
     }
 }
 
+fn lock_audio(
+    a: &std::sync::Mutex<crate::audio_system::AudioSetup>,
+) -> std::sync::MutexGuard<'_, crate::audio_system::AudioSetup> {
+    a.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// Run the raw launch connection after a successful pairing and report what happens. Returns
 /// `true` if the user cancelled.
+#[allow(clippy::too_many_arguments)]
 fn serve_launch(
     listener: TcpListener,
     tx: mpsc::Sender<NetEvent>,
     rx: &mpsc::Receiver<NetEvent>,
     media: Option<Media>,
     feed: Option<&DriverFeed>,
+    audio: Option<&std::sync::Mutex<crate::audio_system::AudioSetup>>,
     show_tracking: bool,
     out: &mut impl Write,
 ) -> bool {
@@ -592,6 +613,14 @@ fn serve_launch(
             Notice::Tracking(_) | Notice::PictureSent(_) => {}
             Notice::Reached(s) => {
                 let _ = writeln!(o, "Launch: {}.", s.describe());
+                if let (Stage::Established, Some(a)) = (s, audio) {
+                    if let Err(e) = lock_audio(a).connected() {
+                        let _ = writeln!(
+                            o,
+                            "Audio: could not switch the default devices ({e}). Pick them in your sound settings."
+                        );
+                    }
+                }
             }
             Notice::ClockSynced => {
                 let _ = writeln!(o, "Launch: clock synchronised.");

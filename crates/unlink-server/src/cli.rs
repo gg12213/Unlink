@@ -75,10 +75,18 @@ pub struct SessionArgs {
     /// Take pictures from the SteamVR driver over the local link instead of a test source.
     #[arg(long, conflicts_with_all = ["test_image", "test_pattern"])]
     pub driver_link: bool,
-    /// Play the PC's audio (what the default output device is playing) on the headset. Windows
-    /// only; not yet tried on a headset.
+    /// Headset audio and microphone. While a headset is connected, a virtual speaker and a
+    /// virtual microphone become the system's default devices; the previous ones come back
+    /// afterwards. Windows uses "Virtual Audio Driver by MTT" or "Steam Streaming Speakers" and
+    /// "Steam Streaming Microphone"; Linux creates its devices with pactl.
     #[arg(long, conflicts_with = "test_tone")]
     pub audio: bool,
+    /// With --audio: leave the microphone off.
+    #[arg(long, requires = "audio")]
+    pub no_mic: bool,
+    /// With --audio (Windows): keep your normal output device and send a copy of what it plays.
+    #[arg(long, requires = "audio")]
+    pub pc_speakers: bool,
     /// Ask the headset where its floor is (its play-area boundary) and give that height to the
     /// SteamVR driver. Not yet tried on a headset; if the headset does not answer, the fixed
     /// floor offset stays.

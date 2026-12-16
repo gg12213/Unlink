@@ -264,6 +264,7 @@ fn the_still_image_arrives_decryptable_after_the_headset_completes_startup() {
                 refresh_hz: 72,
                 haptics: None,
                 audio: None,
+                mic: None,
                 floor: false,
                 tone: false,
             }),

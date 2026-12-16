@@ -6,6 +6,8 @@
 //! never print success.
 
 pub mod audio_capture;
+pub mod audio_mic;
+pub mod audio_system;
 pub mod cli;
 pub mod commands;
 pub mod control_session;

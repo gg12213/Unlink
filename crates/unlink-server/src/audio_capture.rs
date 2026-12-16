@@ -2,9 +2,9 @@
 //! the 10 ms stereo `f32` blocks the audio topic carries.
 //!
 //! The conversion (channel mix, resampling to 48 kHz, block queue) is plain code with unit
-//! tests. Capturing is Windows only (WASAPI loopback through `cpal`); other systems report that
-//! it is not available. Status: the conversion is tested; capture has not been run, and the
-//! headset has only been shown to play a generated tone, never captured audio.
+//! tests. Capturing is WASAPI loopback through `cpal` on Windows and a `parec` child process on
+//! Linux (never run). Status: an ignored test captured a tone from a virtual speaker on one
+//! Windows PC; whether captured audio sounds right on a headset is unverified.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -131,6 +131,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub struct Capture {
     queue: Arc<Mutex<BlockQueue>>,
     description: String,
+    child: Option<std::process::Child>,
     #[cfg(windows)]
     stop: Option<std::sync::mpsc::Sender<()>>,
     #[cfg(windows)]
@@ -153,13 +154,55 @@ impl Capture {
         lock(&self.queue).dropped_blocks()
     }
 
-    #[cfg(not(windows))]
-    pub fn start() -> Result<Self, String> {
-        Err("capturing PC audio is only available on Windows so far".into())
+    /// Captures from a command that writes 48 kHz stereo little-endian `f32` to its standard
+    /// output (`parec` on Linux).
+    pub fn from_command(mut command: std::process::Command) -> Result<Self, String> {
+        use std::io::Read as _;
+        let mut child = command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("cannot start the audio recorder: {e}"))?;
+        let mut stdout = child.stdout.take().ok_or("audio recorder has no output")?;
+        let queue = Arc::new(Mutex::new(BlockQueue::default()));
+        let shared = Arc::clone(&queue);
+        std::thread::spawn(move || {
+            let mut bytes = [0u8; BLOCK_BYTES];
+            let mut samples = Vec::with_capacity(BLOCK_FRAMES * 2);
+            while stdout.read_exact(&mut bytes).is_ok() {
+                samples.clear();
+                samples.extend(
+                    bytes
+                        .chunks_exact(4)
+                        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+                );
+                lock(&shared).push(&samples);
+            }
+        });
+        Ok(Self {
+            queue,
+            description: "48000 Hz stereo".into(),
+            child: Some(child),
+            #[cfg(windows)]
+            stop: None,
+            #[cfg(windows)]
+            thread: None,
+        })
     }
 
-    #[cfg(windows)]
     pub fn start() -> Result<Self, String> {
+        Self::start_on(None)
+    }
+
+    #[cfg(not(windows))]
+    pub fn start_on(_device: Option<&str>) -> Result<Self, String> {
+        Err("capturing an audio device directly is only available on Windows".into())
+    }
+
+    /// Records what the named output device plays, or the default output device.
+    #[cfg(windows)]
+    pub fn start_on(device: Option<&str>) -> Result<Self, String> {
+        let wanted = device.map(str::to_owned);
         use cpal::SampleFormat;
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -171,9 +214,16 @@ impl Capture {
         let thread = std::thread::spawn(move || {
             let built = (|| -> Result<(cpal::Stream, String), String> {
                 let host = cpal::default_host();
-                let device = host
-                    .default_output_device()
-                    .ok_or("no default audio output device to capture")?;
+                let device = match &wanted {
+                    Some(name) => host
+                        .output_devices()
+                        .map_err(|e| format!("cannot list audio devices: {e}"))?
+                        .find(|d| d.description().is_ok_and(|i| i.name() == name))
+                        .ok_or_else(|| format!("audio device \"{name}\" was not found"))?,
+                    None => host
+                        .default_output_device()
+                        .ok_or("no default audio output device to capture")?,
+                };
                 let supported = device
                     .default_output_config()
                     .map_err(|e| format!("cannot read the output device format: {e}"))?;
@@ -194,7 +244,11 @@ impl Capture {
                     converter.push(&scratch, &mut stereo);
                     lock(&q).push(&stereo);
                 };
-                let on_error = |e| eprintln!("warning: audio capture error: {e}");
+                let on_error = |e: cpal::Error| {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED
+                        .call_once(|| eprintln!("warning: audio capture error: {e} (shown once)"));
+                };
                 // Building an input stream on an output device records what it plays (loopback).
                 let stream = match format {
                     SampleFormat::F32 => device.build_input_stream(
@@ -242,6 +296,7 @@ impl Capture {
             Ok(Ok(description)) => Ok(Self {
                 queue,
                 description,
+                child: None,
                 stop: Some(stop_tx),
                 thread: Some(thread),
             }),
@@ -256,6 +311,10 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         #[cfg(windows)]
         {
             if let Some(s) = self.stop.take() {
@@ -362,6 +421,65 @@ mod tests {
         assert!(!c.description().is_empty());
         std::thread::sleep(std::time::Duration::from_millis(300));
         drop(c);
+    }
+
+    /// Plays a quiet tone into a virtual speaker (nobody hears it) and checks it is captured.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs the Steam Streaming Speakers device"]
+    fn a_tone_played_into_the_virtual_speaker_is_captured() {
+        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        let name = "Speakers (Steam Streaming Speakers)";
+        let capture = Capture::start_on(Some(name)).unwrap();
+        let device = cpal::default_host()
+            .output_devices()
+            .unwrap()
+            .find(|d| d.description().is_ok_and(|i| i.name() == name))
+            .unwrap();
+        let config: cpal::StreamConfig = device.default_output_config().unwrap().into();
+        let (channels, rate) = (usize::from(config.channels), config.sample_rate as f32);
+        let mut n = 0u64;
+        let stream = device
+            .build_output_stream(
+                config,
+                move |out: &mut [f32], _: &_| {
+                    for frame in out.chunks_mut(channels) {
+                        frame.fill(0.2 * (n as f32 * 440.0 * std::f32::consts::TAU / rate).sin());
+                        n += 1;
+                    }
+                },
+                |_| {},
+                None,
+            )
+            .unwrap();
+        stream.play().unwrap();
+        let mut source = capture.source();
+        let mut left = Vec::new();
+        let start = std::time::Instant::now();
+        while start.elapsed().as_millis() < 2_500 {
+            while let Some(b) = source() {
+                left.extend(
+                    b.chunks_exact(8)
+                        .map(|f| f32::from_le_bytes([f[0], f[1], f[2], f[3]])),
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(stream);
+        let tail = &left[left.len().saturating_sub(48_000)..];
+        let rms = (tail.iter().map(|v| v * v).sum::<f32>() / tail.len() as f32).sqrt();
+        let crossings = tail
+            .windows(2)
+            .filter(|w| w[0] < 0.0 && w[1] >= 0.0)
+            .count();
+        let hz = crossings as f32 * 48_000.0 / tail.len() as f32;
+        println!(
+            "captured {} frames, rms {rms:.3}, about {hz:.0} Hz",
+            left.len()
+        );
+        assert!(left.len() > 48_000, "too little audio: {}", left.len());
+        assert!(rms > 0.005, "captured silence: {rms}");
+        assert!((hz - 440.0).abs() < 25.0, "wrong pitch: {hz}");
     }
 
     #[test]

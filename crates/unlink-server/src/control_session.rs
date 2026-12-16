@@ -244,6 +244,8 @@ pub struct Media {
     pub haptics: Option<HapticSource>,
     /// PC audio to play on the headset (instead of the test tone).
     pub audio: Option<AudioSource>,
+    /// Where the headset microphone's samples go.
+    pub mic: Option<crate::audio_mic::MicSink>,
     /// Also play the diagnostic tone.
     pub tone: bool,
     /// Ask the headset for its play-area boundary and report the floor height (unverified on
@@ -380,6 +382,7 @@ pub struct ControlSession {
     refresh_hz: u32,
     haptic_source: Option<HapticSource>,
     audio_source: Option<AudioSource>,
+    mic_sink: Option<crate::audio_mic::MicSink>,
     haptic_seq: u32,
     /// Stops to send: `(due, hand)`.
     haptic_stops: Vec<(u64, u8)>,
@@ -452,6 +455,7 @@ impl ControlSession {
             refresh_hz: 72,
             haptic_source: None,
             audio_source: None,
+            mic_sink: None,
             haptic_seq: 0,
             haptic_stops: Vec::new(),
             haptic_reset_sent: false,
@@ -501,6 +505,7 @@ impl ControlSession {
         s.refresh_hz = media.refresh_hz;
         s.haptic_source = media.haptics;
         s.audio_source = media.audio;
+        s.mic_sink = media.mic;
         if media.floor {
             let mut seeds = [0u8; 8];
             getrandom::fill(&mut seeds).expect("system randomness");
@@ -692,6 +697,9 @@ impl ControlSession {
             audio::CHANNEL => {
                 if let Some(seg) = self.mic.push(frame) {
                     if let Ok((_, samples)) = audio::decode(&seg) {
+                        if let Some(sink) = self.mic_sink.as_mut() {
+                            (sink.0)(samples);
+                        }
                         self.mic_peak = self.mic_peak.max(audio::peak_i16(samples));
                         if now >= self.next_mic_notice {
                             self.next_mic_notice = now + NS_PER_MS * 1000;
@@ -1075,8 +1083,9 @@ impl ControlSession {
                     Some(b) if b.len() == audio::BLOCK_BYTES => b,
                     Some(_) => continue,
                     None => {
-                        // Nothing playing on the PC: send nothing and do not build up a backlog.
-                        self.audio_next_at = now;
+                        // Nothing playing on the PC: send nothing, do not build up a backlog, and
+                        // look again shortly (a deadline of `now` would spin the session loop).
+                        self.audio_next_at = now + AUDIO_BLOCK_NS / 2;
                         break;
                     }
                 },
@@ -1867,6 +1876,7 @@ mod tests {
             refresh_hz: 72,
             haptics: None,
             audio: None,
+            mic: None,
             floor: false,
             tone: false,
         });
@@ -1914,6 +1924,7 @@ mod tests {
             refresh_hz: 72,
             haptics: None,
             audio: None,
+            mic: None,
             floor: false,
             tone: false,
         });
@@ -1967,6 +1978,7 @@ mod tests {
             refresh_hz: 72,
             haptics: None,
             audio: None,
+            mic: None,
             floor: false,
             tone: false,
         });
@@ -2008,6 +2020,7 @@ mod tests {
             refresh_hz: 72,
             haptics: None,
             audio: None,
+            mic: None,
             floor: false,
             tone: false,
         });
@@ -2171,6 +2184,7 @@ mod tests {
             refresh_hz: 72,
             haptics: Some(HapticSource(source)),
             audio: None,
+            mic: None,
             floor: false,
             tone: false,
         });
@@ -2252,6 +2266,7 @@ mod tests {
             refresh_hz: 72,
             haptics: None,
             audio: Some(AudioSource(source)),
+            mic: None,
             tone: false,
             floor: false,
         });
@@ -2266,7 +2281,7 @@ mod tests {
             }
             q.push_back(vec![0u8; 12]); // a wrong-sized block is skipped, not sent
         }
-        let m = audio_messages(&s.tick(5010 * MS).to_peer);
+        let m = audio_messages(&s.tick(5015 * MS).to_peer);
         assert_eq!(m.len(), 2, "paced 10 ms apart, not in a burst");
         let m = audio_messages(&s.tick(5030 * MS).to_peer);
         assert_eq!(m.len(), 1, "the third; the wrong-sized block is skipped");
@@ -2379,6 +2394,7 @@ mod tests {
             refresh_hz: 72,
             haptics: None,
             audio: None,
+            mic: None,
             tone: false,
             floor: true,
         }
