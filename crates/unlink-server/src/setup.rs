@@ -7,7 +7,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::doctor::{self, Facts};
+use crate::doctor::{self, Facts, USBIP_URL};
 
 /// Everything `doctor` and `setup` do to the machine, so tests can fake it.
 pub trait System {
@@ -31,6 +31,12 @@ pub struct Plan {
 
 pub fn plan(facts: &Facts, driver_dir: Option<&Path>) -> Plan {
     let mut plan = Plan::default();
+    // Never installed from here: it is a kernel driver, and that is the user's call to make.
+    if !facts.usbip_exe || !facts.usbip_driver {
+        plan.notes.push(format!(
+            "Headset audio and microphone need usbip-win2, a driver with Microsoft-signed releases. Unlink will not install it for you:\n  1. Create a System Restore point.\n  2. Download USBip-0.9.8.1-x64.exe (arm64 is next to it) from {USBIP_URL}\n  3. Run it. USB 3 devices disconnect for a moment while it installs.\n  4. Run `unlink doctor`."
+        ));
+    }
     if facts.unlink_drivers.is_empty() {
         match (facts.steamvr.first(), driver_dir) {
             (None, _) => plan.notes.push(
@@ -319,7 +325,7 @@ mod tests {
         )
     }
 
-    const BARE: &str = "steamvr=V\ndone";
+    const BARE: &str = "usbip_exe=yes\nusbip_driver=yes\nsteamvr=V\ndone";
 
     #[test]
     fn nothing_runs_without_a_yes() {
@@ -355,6 +361,15 @@ mod tests {
         assert_eq!(code, 1);
         assert!(out.contains("SteamVR was not found"));
         assert!(fake.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn missing_usbip_is_explained_and_never_installed() {
+        let fake = Fake::new("steamvr=V\nunlink_driver=D\ndone");
+        let (code, out, _) = go(&fake, None, "y\n");
+        assert_eq!(code, 1);
+        assert!(out.contains(USBIP_URL) && out.contains("will not install it for you"));
+        assert!(!out.contains("Continue") && fake.calls.borrow().is_empty());
     }
 
     #[test]

@@ -13,6 +13,66 @@ pub struct Facts {
     pub steamvr: Vec<PathBuf>,
     /// Registered driver folders whose manifest is named `unlink`.
     pub unlink_drivers: Vec<PathBuf>,
+    /// The installed usbip-win2 version, as its uninstall entry gives it.
+    pub usbip_version: Option<String>,
+    /// `usbip.exe` is in its install folder.
+    pub usbip_exe: bool,
+    /// The `usbip2_ude` driver service is registered.
+    pub usbip_driver: bool,
+}
+
+/// usbip-win2's signed releases are published here (the upstream project).
+pub const USBIP_URL: &str = "https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1";
+/// Releases before this one can bluescreen with audio devices (upstream issue 181).
+const USBIP_MIN: [u32; 4] = [0, 9, 8, 0];
+
+/// Parses `0.9.8.1` (or a shorter form) into comparable parts.
+fn version(text: &str) -> Option<[u32; 4]> {
+    let mut parts = [0; 4];
+    let mut fields = text.trim().split('.');
+    for part in &mut parts {
+        match fields.next() {
+            Some(f) => *part = f.parse().ok()?,
+            None => break,
+        }
+    }
+    fields.next().is_none().then_some(parts)
+}
+
+fn usbip_check(facts: &Facts) -> Check {
+    let get = format!("run `unlink setup` for how to install it ({USBIP_URL}).");
+    if !facts.usbip_exe && !facts.usbip_driver {
+        return fail("Headset audio: usbip-win2 is not installed", get);
+    }
+    if !facts.usbip_exe || !facts.usbip_driver {
+        let missing = if facts.usbip_exe {
+            "its driver"
+        } else {
+            "usbip.exe"
+        };
+        return fail(
+            format!("Headset audio: usbip-win2 is only partly installed ({missing} is missing)"),
+            format!("reinstall it: {USBIP_URL}"),
+        );
+    }
+    let found = facts.usbip_version.as_deref();
+    match found.and_then(version) {
+        Some(v) if v >= USBIP_MIN => pass(format!(
+            "Headset audio: usbip-win2 {}",
+            found.unwrap_or_default()
+        )),
+        Some(_) => fail(
+            format!(
+                "Headset audio: usbip-win2 {} can bluescreen with audio devices",
+                found.unwrap_or_default()
+            ),
+            format!("update it to 0.9.8.1: {USBIP_URL}"),
+        ),
+        None => fail(
+            "Headset audio: usbip-win2 is installed but its version could not be read",
+            format!("make sure it is 0.9.8.0 or newer: {USBIP_URL}"),
+        ),
+    }
 }
 
 /// Parses the probe's `key=value` lines. Output without the final `done` is incomplete and
@@ -30,6 +90,9 @@ pub fn parse(output: &str) -> Result<Facts, String> {
         match key {
             "steamvr" => facts.steamvr.push(value.into()),
             "unlink_driver" => facts.unlink_drivers.push(value.into()),
+            "usbip_version" => facts.usbip_version = Some(value.into()),
+            "usbip_exe" => facts.usbip_exe = value == "yes",
+            "usbip_driver" => facts.usbip_driver = value == "yes",
             _ => {}
         }
     }
@@ -85,7 +148,7 @@ pub fn checks(facts: &Facts) -> Vec<Check> {
             "keep one; remove the others with `vrpathreg removedriver <folder>`.",
         ),
     };
-    vec![steamvr, driver]
+    vec![usbip_check(facts), steamvr, driver]
 }
 
 pub fn pairing_check(stored: Result<bool, String>) -> Check {
@@ -126,6 +189,7 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) const READY: &str = "\
+        usbip_version=0.9.8.1\nusbip_exe=yes\nusbip_driver=yes\n\
         steamvr=V\nunlink_driver=D\ndone\n";
 
     fn facts(text: &str) -> Facts {
@@ -144,9 +208,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn usbip_must_be_whole_and_new_enough() {
+        let check = |text: &str| usbip_check(&facts(&format!("{text}\ndone")));
+        let whole = "usbip_exe=yes\nusbip_driver=yes\nusbip_version=";
+        assert!(check("").text.contains("not installed"));
+        assert!(
+            check("usbip_exe=yes")
+                .text
+                .contains("its driver is missing")
+        );
+        assert!(
+            check("usbip_driver=yes")
+                .text
+                .contains("usbip.exe is missing")
+        );
+        assert!(
+            check(&format!("{whole}0.9.7.8"))
+                .text
+                .contains("bluescreen")
+        );
+        assert!(
+            check(&format!("{whole}garbage"))
+                .text
+                .contains("could not be read")
+        );
+        for ok in ["0.9.8.0", "0.9.8.1", "0.10", "1.0.0"] {
+            assert!(check(&format!("{whole}{ok}")).ok, "{ok}");
+        }
+    }
+
+    #[test]
     fn duplicate_driver_registrations_fail() {
         let c = checks(&facts("unlink_driver=A\nunlink_driver=B\ndone"));
-        assert!(!c[1].ok && c[1].text.contains("2 copies"));
+        assert!(!c[2].ok && c[2].text.contains("2 copies"));
     }
 
     #[test]
