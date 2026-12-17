@@ -32,9 +32,9 @@ impl Layout {
 
     fn serial(self) -> &'static str {
         if self.microphone {
-            "UNLINK-HEADSET-1"
-        } else {
             "UNLINK-SPEAKER-1"
+        } else {
+            "UNLINK-AUDIO-TEST"
         }
     }
 
