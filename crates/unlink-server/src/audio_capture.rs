@@ -1,10 +1,9 @@
-//! PC audio for the headset: capture what the default output device is playing and cut it into
-//! the 10 ms stereo `f32` blocks the audio topic carries.
+//! PC audio for the headset: 48 kHz stereo samples cut into the 10 ms `f32` blocks the audio
+//! topic carries.
 //!
-//! The conversion (channel mix, resampling to 48 kHz, block queue) is plain code with unit
-//! tests. Capturing is WASAPI loopback through `cpal` on Windows and a `parec` child process on
-//! Linux (never run). Status: an ignored test captured a tone from the default output on one
-//! Windows PC (see `audio_system`); whether captured audio sounds right on a headset is unverified.
+//! The block queue, silence filler and monitor are plain code with unit tests. On Linux the
+//! samples come from a `parec` child process (never run). Windows has no sample source yet (the
+//! USB audio device is being built), so there the headset gets silence and the test beep.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -15,76 +14,6 @@ use unlink_proto::audio::{BLOCK_BYTES, BLOCK_FRAMES, SAMPLE_RATE};
 const MAX_BLOCKS: usize = 10;
 /// What is kept after dropping (about 30 ms).
 const KEEP_BLOCKS: usize = 3;
-
-/// Turns interleaved device samples into 48 kHz stereo, with linear interpolation between samples.
-#[derive(Debug)]
-pub struct StereoConverter {
-    channels: usize,
-    step: f64, // input frames consumed per output frame
-    pos: f64,  // position of the next output frame, in input frames after `prev`
-    prev: [f32; 2],
-}
-
-impl StereoConverter {
-    pub fn new(channels: usize, rate: u32) -> Option<Self> {
-        if channels == 0 || channels > 16 || !(8_000..=384_000).contains(&rate) {
-            return None;
-        }
-        Some(Self {
-            channels,
-            step: f64::from(rate) / f64::from(SAMPLE_RATE),
-            pos: 0.0,
-            prev: [0.0; 2],
-        })
-    }
-
-    /// Mixes one frame down to left and right. Channel order is the WASAPI one:
-    /// front left, front right, centre, low frequency, back left, back right, side left, side right.
-    fn mix(&self, frame: &[f32]) -> [f32; 2] {
-        match frame.len() {
-            1 => [frame[0], frame[0]],
-            2 => [frame[0], frame[1]],
-            _ => {
-                let at = |i: usize| frame.get(i).copied().unwrap_or(0.0);
-                let c = 0.707 * at(2);
-                let l = at(0) + c + 0.707 * at(4) + 0.707 * at(6);
-                let r = at(1) + c + 0.707 * at(5) + 0.707 * at(7);
-                [l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0)]
-            }
-        }
-    }
-
-    /// Appends the converted frames for `input` (interleaved, `channels` per frame) to `out`.
-    pub fn push(&mut self, input: &[f32], out: &mut Vec<f32>) {
-        let frames: Vec<[f32; 2]> = input
-            .chunks_exact(self.channels)
-            .map(|f| self.mix(f))
-            .collect();
-        // Input frame k (0-based) sits at position k + 1 after `prev`.
-        let mut last = self.prev;
-        let at = |i: i64, prev: [f32; 2]| {
-            if i <= 0 {
-                prev
-            } else {
-                frames[(i - 1) as usize]
-            }
-        };
-        while self.pos < frames.len() as f64 {
-            let base = self.pos.floor() as i64;
-            let t = (self.pos - base as f64) as f32;
-            let a = at(base, last);
-            let b = at(base + 1, last);
-            out.push(a[0] + (b[0] - a[0]) * t);
-            out.push(a[1] + (b[1] - a[1]) * t);
-            self.pos += self.step;
-        }
-        if let Some(f) = frames.last() {
-            last = *f;
-        }
-        self.prev = last;
-        self.pos -= frames.len() as f64;
-    }
-}
 
 /// Stereo samples waiting to be sent as 10 ms blocks.
 #[derive(Debug, Default)]
@@ -210,10 +139,6 @@ pub struct Capture {
     queue: Arc<Mutex<BlockQueue>>,
     description: String,
     child: Option<std::process::Child>,
-    #[cfg(windows)]
-    stop: Option<std::sync::mpsc::Sender<()>>,
-    #[cfg(windows)]
-    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Capture {
@@ -270,128 +195,15 @@ impl Capture {
             queue,
             description: "48000 Hz stereo".into(),
             child: Some(child),
-            #[cfg(windows)]
-            stop: None,
-            #[cfg(windows)]
-            thread: None,
         })
     }
 
-    pub fn start() -> Result<Self, String> {
-        Self::start_on(None)
-    }
-
-    #[cfg(not(windows))]
-    pub fn start_on(_device: Option<&str>) -> Result<Self, String> {
-        Err("capturing an audio device directly is only available on Windows".into())
-    }
-
-    /// Records what the named output device plays, or the default output device.
-    #[cfg(windows)]
-    pub fn start_on(device: Option<&str>) -> Result<Self, String> {
-        let wanted = device.map(str::to_owned);
-        use cpal::SampleFormat;
-        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-
-        let queue = Arc::new(Mutex::new(BlockQueue::default()));
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<String, String>>();
-        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-        let thread_queue = Arc::clone(&queue);
-        // The stream is created, kept and dropped on this one thread.
-        let thread = std::thread::spawn(move || {
-            let built = (|| -> Result<(cpal::Stream, String), String> {
-                let host = cpal::default_host();
-                let device = match &wanted {
-                    Some(name) => host
-                        .output_devices()
-                        .map_err(|e| format!("cannot list audio devices: {e}"))?
-                        .find(|d| d.description().is_ok_and(|i| i.name() == name))
-                        .ok_or_else(|| format!("audio device \"{name}\" was not found"))?,
-                    None => host
-                        .default_output_device()
-                        .ok_or("no default audio output device to capture")?,
-                };
-                let supported = device
-                    .default_output_config()
-                    .map_err(|e| format!("cannot read the output device format: {e}"))?;
-                let format = supported.sample_format();
-                let config: cpal::StreamConfig = supported.into();
-                let channels = usize::from(config.channels);
-                let rate = config.sample_rate;
-                let mut converter = StereoConverter::new(channels, rate).ok_or_else(|| {
-                    format!("unsupported audio format: {channels} channels at {rate} Hz")
-                })?;
-                let q = thread_queue;
-                let mut scratch: Vec<f32> = Vec::new();
-                let mut stereo: Vec<f32> = Vec::new();
-                let mut handle = move |samples: &mut dyn Iterator<Item = f32>| {
-                    scratch.clear();
-                    scratch.extend(samples);
-                    stereo.clear();
-                    converter.push(&scratch, &mut stereo);
-                    lock(&q).push(&stereo);
-                };
-                let on_error = |e: cpal::Error| {
-                    static WARNED: std::sync::Once = std::sync::Once::new();
-                    WARNED
-                        .call_once(|| eprintln!("warning: audio capture error: {e} (shown once)"));
-                };
-                // Building an input stream on an output device records what it plays (loopback).
-                let stream = match format {
-                    SampleFormat::F32 => device.build_input_stream(
-                        config,
-                        move |data: &[f32], _: &_| handle(&mut data.iter().copied()),
-                        on_error,
-                        None,
-                    ),
-                    SampleFormat::I16 => device.build_input_stream(
-                        config,
-                        move |data: &[i16], _: &_| {
-                            handle(&mut data.iter().map(|s| f32::from(*s) / 32768.0))
-                        },
-                        on_error,
-                        None,
-                    ),
-                    SampleFormat::I32 => device.build_input_stream(
-                        config,
-                        move |data: &[i32], _: &_| {
-                            handle(&mut data.iter().map(|s| *s as f32 / 2_147_483_648.0))
-                        },
-                        on_error,
-                        None,
-                    ),
-                    other => return Err(format!("unsupported audio sample format: {other}")),
-                }
-                .map_err(|e| format!("cannot capture the output device: {e}"))?;
-                stream
-                    .play()
-                    .map_err(|e| format!("cannot start audio capture: {e}"))?;
-                Ok((stream, format!("{channels} channels, {rate} Hz, {format}")))
-            })();
-            match built {
-                Ok((stream, description)) => {
-                    let _ = ready_tx.send(Ok(description));
-                    let _ = stop_rx.recv(); // until stopped or dropped
-                    drop(stream);
-                }
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e));
-                }
-            }
-        });
-        match ready_rx.recv() {
-            Ok(Ok(description)) => Ok(Self {
-                queue,
-                description,
-                child: None,
-                stop: Some(stop_tx),
-                thread: Some(thread),
-            }),
-            Ok(Err(e)) => {
-                let _ = thread.join();
-                Err(e)
-            }
-            Err(_) => Err("audio capture thread ended unexpectedly".into()),
+    /// A capture with nothing feeding it: its source yields silence and the test beep.
+    pub fn silent() -> Self {
+        Self {
+            queue: Arc::default(),
+            description: "silence".into(),
+            child: None,
         }
     }
 }
@@ -401,15 +213,6 @@ impl Drop for Capture {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
-        }
-        #[cfg(windows)]
-        {
-            if let Some(s) = self.stop.take() {
-                let _ = s.send(());
-            }
-            if let Some(t) = self.thread.take() {
-                let _ = t.join();
-            }
         }
     }
 }
@@ -425,90 +228,6 @@ impl std::fmt::Debug for Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn convert(channels: usize, rate: u32, input: &[f32]) -> Vec<f32> {
-        let mut c = StereoConverter::new(channels, rate).unwrap();
-        let mut out = Vec::new();
-        c.push(input, &mut out);
-        out
-    }
-
-    #[test]
-    fn stereo_at_48k_passes_through() {
-        let input: Vec<f32> = (0..20).map(|i| i as f32 / 20.0).collect();
-        // The first frame interpolates from silence at position 0, so it is the previous (zero) one.
-        let out = convert(2, 48_000, &input);
-        assert_eq!(out.len(), input.len());
-        assert_eq!(&out[2..], &input[..input.len() - 2], "delayed by one frame");
-    }
-
-    #[test]
-    fn mono_is_duplicated_and_surround_is_mixed_down() {
-        let out = convert(1, 48_000, &[0.5, 0.25]);
-        assert_eq!(out, [0.0, 0.0, 0.5, 0.5]);
-        // 5.1: front left only, then centre only.
-        let mut f = [0.0f32; 12];
-        f[0] = 1.0;
-        f[8] = 1.0; // second frame, channel 2 (centre)
-        let out = convert(6, 48_000, &f);
-        assert_eq!(out.len(), 4);
-        assert!(
-            (out[2] - 1.0).abs() < 1e-6 && out[3].abs() < 1e-6,
-            "front left stays left"
-        );
-        // Second output frame is not emitted until the next push: check mix directly.
-        let c = StereoConverter::new(6, 48_000).unwrap();
-        let m = c.mix(&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
-        assert!(
-            (m[0] - 0.707).abs() < 1e-3 && (m[1] - 0.707).abs() < 1e-3,
-            "centre in both"
-        );
-    }
-
-    #[test]
-    fn resampling_keeps_the_rate_ratio_across_pushes() {
-        let mut c = StereoConverter::new(2, 44_100).unwrap();
-        let mut out = Vec::new();
-        for _ in 0..100 {
-            c.push(&[0.1; 441 * 2], &mut out); // 10 ms of input per push
-        }
-        let frames = out.len() / 2;
-        assert!(
-            (frames as i64 - 48_000).abs() <= 2,
-            "one second in, one second out: {frames}"
-        );
-        let mut up = StereoConverter::new(2, 24_000).unwrap();
-        let mut out = Vec::new();
-        for _ in 0..50 {
-            up.push(&[0.1; 480 * 2], &mut out);
-        }
-        assert!((out.len() as i64 / 2 - 48_000).abs() <= 2);
-    }
-
-    #[test]
-    fn a_ramp_stays_a_ramp_when_resampled() {
-        let input: Vec<f32> = (0..441).flat_map(|i| [i as f32 / 441.0; 2]).collect();
-        let mut c = StereoConverter::new(2, 44_100).unwrap();
-        let mut out = Vec::new();
-        c.push(&input, &mut out);
-        let left: Vec<f32> = out.iter().step_by(2).copied().collect();
-        assert!(
-            left.windows(2).all(|w| w[1] >= w[0] - 1e-6),
-            "monotonic, no jumps"
-        );
-        assert!(left.windows(2).all(|w| w[1] - w[0] < 0.01));
-    }
-
-    /// Needs an audio output device (run with `--ignored` on a Windows PC).
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "needs an audio output device"]
-    fn capture_starts_and_stops_on_this_machine() {
-        let c = Capture::start().expect("loopback capture starts");
-        assert!(!c.description().is_empty());
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        drop(c);
-    }
 
     #[test]
     fn silence_fills_gaps_at_one_block_per_10_ms_and_not_between_bursts() {
@@ -548,13 +267,6 @@ mod tests {
             lines,
             ["Audio: sending PC sound (loudest 50% in the last 10 s)."]
         );
-    }
-
-    #[test]
-    fn bad_formats_are_refused() {
-        assert!(StereoConverter::new(0, 48_000).is_none());
-        assert!(StereoConverter::new(2, 100).is_none());
-        assert!(StereoConverter::new(64, 48_000).is_none());
     }
 
     #[test]

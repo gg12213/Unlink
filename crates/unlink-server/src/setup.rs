@@ -1,14 +1,13 @@
 //! `unlink doctor` and `unlink setup`: the machine-facing side.
 //!
-//! `setup` registers the SteamVR driver and points at anything it cannot do itself (VB-CABLE for
-//! the microphone). Verification: planning, confirmation and result handling are unit tested
+//! `setup` registers the SteamVR driver and points at anything it cannot do itself. Verification: planning, confirmation and result handling are unit tested
 //! against a fake system. The `vrpathreg` registration has never been run from here.
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::doctor::{self, Facts, VB_CABLE_URL};
+use crate::doctor::{self, Facts};
 
 /// Everything `doctor` and `setup` do to the machine, so tests can fake it.
 pub trait System {
@@ -32,11 +31,6 @@ pub struct Plan {
 
 pub fn plan(facts: &Facts, driver_dir: Option<&Path>) -> Plan {
     let mut plan = Plan::default();
-    if !facts.microphone() {
-        plan.notes.push(format!(
-            "The headset microphone needs VB-CABLE: install it from {VB_CABLE_URL} (free), then restart Windows."
-        ));
-    }
     if facts.unlink_drivers.is_empty() {
         match (facts.steamvr.first(), driver_dir) {
             (None, _) => plan.notes.push(
@@ -325,7 +319,7 @@ mod tests {
         )
     }
 
-    const BARE: &str = "render=CABLE Input (x)\ncapture=CABLE Output (x)\nsteamvr=V\ndone";
+    const BARE: &str = "steamvr=V\ndone";
 
     #[test]
     fn nothing_runs_without_a_yes() {
@@ -355,11 +349,11 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_cable_and_missing_steamvr_are_explained() {
+    fn missing_steamvr_is_explained() {
         let fake = Fake::new("done");
         let (code, out, _) = go(&fake, None, "y\n");
         assert_eq!(code, 1);
-        assert!(out.contains(VB_CABLE_URL) && out.contains("SteamVR was not found"));
+        assert!(out.contains("SteamVR was not found"));
         assert!(fake.calls.borrow().is_empty());
     }
 

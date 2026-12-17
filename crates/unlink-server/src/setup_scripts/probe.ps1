@@ -1,10 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-Get-PnpDevice -Class AudioEndpoint -PresentOnly | Where-Object { $_.Status -eq 'OK' } | ForEach-Object {
-    if ($_.InstanceId -like '*{0.0.0.*') { 'render=' + $_.FriendlyName }
-    elseif ($_.InstanceId -like '*{0.0.1.*') { 'capture=' + $_.FriendlyName }
-}
 $paths = "$env:LOCALAPPDATA\openvr\openvrpaths.vrpath"
 if (Test-Path -LiteralPath $paths) {
     $vr = Get-Content -Raw -LiteralPath $paths | ConvertFrom-Json

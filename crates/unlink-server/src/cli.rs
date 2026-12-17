@@ -75,8 +75,8 @@ pub struct SessionArgs {
     /// Take pictures from the SteamVR driver over the local link instead of a test source.
     #[arg(long, conflicts_with_all = ["test_image", "test_pattern"])]
     pub driver_link: bool,
-    /// Headset audio and microphone. The headset plays what the default output device plays.
-    /// The microphone needs VB-CABLE on Windows; Linux creates its devices with pactl.
+    /// Headset audio and microphone. Linux creates its devices with pactl. On Windows this
+    /// currently only sends silence and a test beep.
     #[arg(long, conflicts_with = "test_tone")]
     pub audio: bool,
     /// With --audio: leave the microphone off.

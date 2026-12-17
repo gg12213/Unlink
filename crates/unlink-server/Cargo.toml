@@ -28,6 +28,3 @@ path = "src/main.rs"
 
 [dev-dependencies]
 rsa = { version = "0.10", features = ["pkcs1v15"] }
-
-[target."cfg(windows)".dependencies]
-cpal = "0.18.2"

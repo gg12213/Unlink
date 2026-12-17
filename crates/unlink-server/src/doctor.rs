@@ -1,7 +1,6 @@
 //! `unlink doctor`: what this PC needs before streaming, and what to do about what is missing.
 //!
-//! Source: the v1.0 release requirement in `CLAUDE.md` and the device names used by
-//! `audio_system`. Verification: parsing and reporting are unit tested on fixtures; the Windows
+//! Source: the v1.0 release requirements in `CLAUDE.md`. Verification: parsing and reporting are unit tested on fixtures; the Windows
 //! probe (`setup_scripts/probe.ps1`) is read-only and is only exercised by running the command.
 
 use std::io::Write;
@@ -10,17 +9,11 @@ use std::path::PathBuf;
 /// What the Windows probe found.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Facts {
-    /// Names of working playback endpoints.
-    pub render: Vec<String>,
-    /// Names of working recording endpoints.
-    pub capture: Vec<String>,
     /// SteamVR runtime folders that contain `vrpathreg.exe`.
     pub steamvr: Vec<PathBuf>,
     /// Registered driver folders whose manifest is named `unlink`.
     pub unlink_drivers: Vec<PathBuf>,
 }
-
-pub const VB_CABLE_URL: &str = "https://vb-audio.com/Cable/";
 
 /// Parses the probe's `key=value` lines. Output without the final `done` is incomplete and
 /// rejected, so a probe that died halfway is never reported as "everything is missing".
@@ -35,8 +28,6 @@ pub fn parse(output: &str) -> Result<Facts, String> {
             continue;
         };
         match key {
-            "render" => facts.render.push(value.into()),
-            "capture" => facts.capture.push(value.into()),
             "steamvr" => facts.steamvr.push(value.into()),
             "unlink_driver" => facts.unlink_drivers.push(value.into()),
             _ => {}
@@ -46,14 +37,6 @@ pub fn parse(output: &str) -> Result<Facts, String> {
         Ok(facts)
     } else {
         Err("the system check did not finish".into())
-    }
-}
-
-impl Facts {
-    /// VB-CABLE needs both its playback end and its recording end.
-    pub fn microphone(&self) -> bool {
-        let has = |list: &[String], name: &str| list.iter().any(|e| e.contains(name));
-        has(&self.render, "CABLE Input") && has(&self.capture, "CABLE Output")
     }
 }
 
@@ -83,22 +66,6 @@ fn fail(text: impl Into<String>, fix: impl Into<String>) -> Check {
 
 /// The Windows checks, in the order they are printed.
 pub fn checks(facts: &Facts) -> Vec<Check> {
-    let speaker = if facts.render.is_empty() {
-        fail(
-            "Headset sound: Windows has no working output device",
-            "plug in or enable any speakers, headphones or monitor audio.",
-        )
-    } else {
-        pass("Headset sound: captured from your default output device")
-    };
-    let microphone = if facts.microphone() {
-        pass("Headset microphone: VB-CABLE")
-    } else {
-        fail(
-            "Headset microphone: VB-CABLE is not installed",
-            format!("install it from {VB_CABLE_URL} (free), then restart Windows."),
-        )
-    };
     let steamvr = if facts.steamvr.is_empty() {
         fail(
             "SteamVR: not found",
@@ -118,7 +85,7 @@ pub fn checks(facts: &Facts) -> Vec<Check> {
             "keep one; remove the others with `vrpathreg removedriver <folder>`.",
         ),
     };
-    vec![speaker, microphone, steamvr, driver]
+    vec![steamvr, driver]
 }
 
 pub fn pairing_check(stored: Result<bool, String>) -> Check {
@@ -158,9 +125,7 @@ pub fn report(checks: &[Check], out: &mut impl Write) -> u8 {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) const READY: &str = "render=Speakers (Some Card)\n\
-        render=CABLE Input (VB-Audio Virtual Cable)\n\
-        capture=CABLE Output (VB-Audio Virtual Cable)\n\
+    pub(crate) const READY: &str = "\
         steamvr=V\nunlink_driver=D\ndone\n";
 
     fn facts(text: &str) -> Facts {
@@ -169,7 +134,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_incomplete_probe_is_an_error() {
-        assert!(parse("render=Speakers\n").is_err());
+        assert!(parse("steamvr=V\n").is_err());
         assert!(parse("").is_err());
     }
 
@@ -179,17 +144,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_microphone_needs_both_ends_of_vb_cable() {
-        assert!(!facts("render=CABLE Input (x)\ndone").microphone());
-        assert!(facts("render=CABLE Input (x)\ncapture=CABLE Output (x)\ndone").microphone());
-        let c = checks(&facts("render=Speakers\ndone"));
-        assert!(c[0].ok && !c[1].ok && c[1].fix.contains(VB_CABLE_URL));
-    }
-
-    #[test]
     fn duplicate_driver_registrations_fail() {
         let c = checks(&facts("unlink_driver=A\nunlink_driver=B\ndone"));
-        assert!(!c[3].ok && c[3].text.contains("2 copies"));
+        assert!(!c[1].ok && c[1].text.contains("2 copies"));
     }
 
     #[test]
