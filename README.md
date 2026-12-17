@@ -80,6 +80,76 @@ Unlink is available under the [MIT License](LICENSE).
 - **Independent project:** Unlink is an independent, community-driven clean-room reimplementation and is not affiliated with, authorized, maintained, or endorsed by Meta Platforms, Inc. or Valve Corporation. All product names, trademarks, and registered trademarks are property of their respective owners.
 - **Use at your own risk:** This is experimental, early-stage software that interacts with VR drivers and network protocols. It is provided "as is" without warranty of any kind—use it at your own risk.
 
+## Build Instructions
+
+### Prerequisites
+
+* [Git](https://git-scm.com/)
+
+* [rustup](https://rustup.rs/)
+
+* [Visual Studio Community 2026 + Desktop Development with C++ workload](https://visualstudio.microsoft.com/vs/community/)
+  
+### Building Unlink
+
+Open PowerShell, and copy and paste the following lines:
+
+```powershell
+cd ~
+```
+
+```powershell
+git clone https://github.com/unlink-org/Unlink.git
+```
+
+
+Afterward, paste the following line:
+
+```powershell
+cd ~/Unlink
+```
+
+Now that you are in the directory of Unlink's source code, you can build it.
+
+```powershell
+cargo build --release -p unlink-server
+```
+
+Once it is built, you need to allow local scripts for the PowerShell session. 
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+```
+
+After, you need to build the driver.
+
+```powershell
+./scripts/build-driver.ps1
+```
+
+From here, restart your PC.
+
+Once restarted, reopen PowerShell, and use cd to get back to the directory.
+
+```powershell
+cd ~/Unlink
+```
+
+Make sure OVRServer_x64.exe and any other Meta/Oculus services are fully closed in Task Manager. Also make sure SteamVR is closed.
+
+When starting for the FIRST time, run this:
+
+```powershell
+.\target\release\unlink.exe pair --driver-link
+```
+
+Any time after that when starting, run this:
+
+```powershell
+.\target\release\unlink.exe run --driver-link
+```
+- If any bugs or issues are encountered, please report them in the [issues](https://github.com/unlink-org/Unlink/issues)
+
 <div align="center">
   <img alt="Unlink logo" src="assets/Logo.png" width="100">
 </div>
