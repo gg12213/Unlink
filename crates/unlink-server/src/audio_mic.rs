@@ -1,9 +1,9 @@
 //! The headset microphone, played into a PC audio device that applications can record from.
 //!
-//! The headset sends 48 kHz mono signed 16-bit buffers on the audio topic. On Linux they are
-//! piped to `pacat` (see `audio_system`; never run). Windows has no microphone device yet (the
-//! USB audio device is being built); the jitter buffer and gain are kept for it and are unit
-//! tested.
+//! The headset sends 48 kHz mono signed 16-bit buffers on the audio topic. On Windows they go
+//! through the jitter buffer (with gain) into the virtual USB headset's microphone endpoint; on
+//! Linux they are piped to `pacat` (see `audio_system`; never run). The jitter buffer is plain
+//! code with unit tests.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -156,6 +156,11 @@ impl MicOutput {
         }
         let buffer = Arc::clone(&self.buffer);
         MicSink(Box::new(move |bytes| lock(&buffer).push_i16(bytes)))
+    }
+
+    /// Puts the samples into a buffer that somebody else plays from.
+    pub fn to_buffer(buffer: Arc<Mutex<JitterBuffer>>) -> Self {
+        Self { buffer, pipe: None }
     }
 
     /// Pipes the raw samples into a command's standard input (`pacat` on Linux).

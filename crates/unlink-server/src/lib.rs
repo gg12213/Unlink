@@ -51,9 +51,9 @@ pub fn main_entry() -> ExitCode {
     };
     init_logging(cli.log_level);
     let stdout = std::io::stdout();
-    let stderr = std::io::stderr();
     let mut out = console::Detached::new(stdout);
-    commands::run(&cli.command, &mut out, &mut stderr.lock())
+    // Not locked: background threads (USB audio) print to stderr while a command runs.
+    commands::run(&cli.command, &mut out, &mut std::io::stderr())
 }
 
 /// Logs go to stderr only; nothing is written to disk. The default level is

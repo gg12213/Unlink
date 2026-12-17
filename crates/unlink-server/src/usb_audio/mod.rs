@@ -5,6 +5,10 @@
 
 pub mod descriptors;
 pub mod device;
+mod meter;
+pub mod windows;
+
+use meter::Meter;
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -93,10 +97,15 @@ impl Server {
         let thread = std::thread::spawn(move || {
             while !flag.load(Ordering::Relaxed) {
                 match listener.accept() {
+                    // Each on its own thread: usbip.exe may open another connection while the
+                    // driver holds the one that carries the device.
                     Ok((stream, peer)) => {
-                        if let Err(e) = connection(stream, peer, layout, &audio, &flag) {
-                            tracing::debug!("USB/IP connection ended: {e}");
-                        }
+                        let (audio, flag) = (Arc::clone(&audio), Arc::clone(&flag));
+                        std::thread::spawn(move || {
+                            if let Err(e) = connection(stream, peer, layout, &audio, &flag) {
+                                tracing::debug!("USB/IP connection ended: {e}");
+                            }
+                        });
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(20)),
                 }
@@ -256,6 +265,34 @@ fn usbip(exe: &Path) -> Command {
     command
 }
 
+/// How long `usbip.exe` gets to attach or detach.
+const USBIP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Runs `command` to the end, or kills it after [`USBIP_TIMEOUT`]. Its output is a few lines,
+/// so reading it after it has exited cannot fill a pipe.
+fn output_within(mut command: Command) -> Result<std::process::Output, String> {
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run usbip.exe: {e}"))?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().map_err(|e| e.to_string()),
+            Ok(None) if start.elapsed() < USBIP_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("usbip.exe did not answer in time".into());
+            }
+        }
+    }
+}
+
 /// The hub port in `usbip attach --terse` output.
 fn parse_port(output: &str) -> Option<u8> {
     output.trim().parse().ok().filter(|p| *p >= 1)
@@ -272,13 +309,13 @@ impl Attached {
     pub fn new(tcp_port: u16) -> Result<Self, String> {
         let exe = usbip_exe()
             .ok_or("usbip-win2 is not installed; run `unlink setup` for how to install it")?;
-        let output = usbip(&exe)
+        let mut command = usbip(&exe);
+        command
             .arg("--tcp-port")
             .arg(tcp_port.to_string())
             .args(["attach", "--remote", "127.0.0.1", "--bus-id", BUS_ID])
-            .args(["--once", "--terse", "--receive-mode", "low-latency"])
-            .output()
-            .map_err(|e| format!("cannot run usbip.exe: {e}"))?;
+            .args(["--once", "--terse", "--receive-mode", "low-latency"]);
+        let output = output_within(command)?;
         let text = String::from_utf8_lossy(&output.stdout);
         match parse_port(&text) {
             Some(hub_port) if output.status.success() => Ok(Self { exe, hub_port }),
@@ -297,9 +334,9 @@ impl Attached {
 
 impl Drop for Attached {
     fn drop(&mut self) {
-        let done = usbip(&self.exe)
-            .args(["detach", "--port", &self.hub_port.to_string()])
-            .output();
+        let mut command = usbip(&self.exe);
+        command.args(["detach", "--port", &self.hub_port.to_string()]);
+        let done = output_within(command);
         match done {
             Ok(o) if o.status.success() => eprintln!("USB audio: detached."),
             _ => eprintln!(
@@ -336,6 +373,23 @@ mod tests {
         let mut reply = [0; 8 + 4 + 312 + 3 * 4];
         s.read_exact(&mut reply).unwrap();
         assert_eq!(reply[..4], [0x01, 0x11, 0x00, 0x05]);
+    }
+
+    #[test]
+    fn a_second_connection_is_served_while_the_device_is_imported() {
+        let server = Server::start(Layout { microphone: true }, 0, Silent).unwrap();
+        let mut attached = connect(&server);
+        let mut request = vec![0x01, 0x11, 0x80, 0x03, 0, 0, 0, 0];
+        let mut bus = [0u8; 32];
+        bus[..3].copy_from_slice(b"1-1");
+        request.extend(bus);
+        attached.write_all(&request).unwrap();
+        attached.read_exact(&mut [0; 320]).unwrap();
+        let mut second = connect(&server);
+        second
+            .write_all(&[0x01, 0x11, 0x80, 0x05, 0, 0, 0, 0])
+            .unwrap();
+        second.read_exact(&mut [0; 8]).unwrap();
     }
 
     #[test]

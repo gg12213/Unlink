@@ -1,14 +1,12 @@
 //! Which PC audio devices the headset uses.
 //!
+//! Windows: a virtual USB headset (see `usb_audio`) is plugged in while a headset is connected.
 //! Linux: a virtual sink and a virtual source are created through `pactl` (PulseAudio or
-//! pipewire-pulse) and made the defaults while a headset is connected. Everything that changes
-//! system state is done by a helper process that undoes it when its standard input closes, so
-//! the defaults come back even if this process is killed.
+//! pipewire-pulse) and made the defaults while a headset is connected. In both cases a helper
+//! process puts the previous default devices back when its standard input closes.
 //!
-//! Windows: no PC audio devices yet. A virtual USB headset served over USB/IP is being built;
-//! until then `--audio` sends silence and the test beep so the headset side can be checked.
-//!
-//! Verification status: script text is unit tested. The Linux path has not been run.
+//! Verification status: the Windows device was tested against Windows with `unlink usb-audio`.
+//! The Linux path has not been run.
 
 use std::io::{BufRead as _, BufReader};
 use std::process::{Child, Command, Stdio};
@@ -117,6 +115,14 @@ fn sh(script: String) -> Command {
     c
 }
 
+/// What the user asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    pub microphone: bool,
+    /// Make the headset's devices the default ones while it is connected.
+    pub switch_defaults: bool,
+}
+
 /// PC audio and microphone routing for one run of the server.
 pub struct AudioSetup {
     pub capture: crate::audio_capture::Capture,
@@ -126,21 +132,23 @@ pub struct AudioSetup {
     /// `Some(microphone)` when there are Linux devices to make the defaults.
     switch: Option<bool>,
     held: Option<Held>,
+    usb: Option<crate::usb_audio::windows::Headset>,
     // Dropped last: the devices must outlive the capture, the player and the switch.
     _devices: Option<Held>,
 }
 
 impl AudioSetup {
     /// Opens the devices. Nothing is made the default yet; see [`Self::connected`].
-    pub fn start(microphone: bool) -> Result<Self, String> {
+    pub fn start(options: Options) -> Result<Self, String> {
         if cfg!(target_os = "linux") {
-            Self::start_linux(microphone)
+            Self::start_linux(options)
         } else {
-            Self::start_windows()
+            Self::start_windows(options)
         }
     }
 
-    fn start_linux(microphone: bool) -> Result<Self, String> {
+    fn start_linux(options: Options) -> Result<Self, String> {
+        let microphone = options.microphone;
         let devices = Held::start(sh(linux_devices_script()))
             .map_err(|e| format!("{e} (is pactl installed and PulseAudio or PipeWire running?)"))?;
         let mut parec = Command::new("parec");
@@ -179,31 +187,50 @@ impl AudioSetup {
             capture,
             mic,
             messages,
-            switch: Some(microphone),
+            switch: options.switch_defaults.then_some(microphone),
             held: None,
+            usb: None,
             _devices: Some(devices),
         })
     }
 
-    fn start_windows() -> Result<Self, String> {
+    fn start_windows(options: Options) -> Result<Self, String> {
+        use std::sync::{Arc, Mutex};
         if !cfg!(windows) {
             return Err("PC audio is supported on Windows and Linux".into());
         }
+        let speaker = Arc::new(Mutex::new(crate::audio_capture::BlockQueue::default()));
+        let microphone = Arc::new(Mutex::new(crate::audio_mic::JitterBuffer::boosted(48_000)));
+        let defaults = crate::usb_audio::windows::Defaults {
+            playback: options.switch_defaults,
+            recording: options.switch_defaults && options.microphone,
+        };
+        let usb = crate::usb_audio::windows::Headset::start(
+            Arc::clone(&speaker),
+            Arc::clone(&microphone),
+            defaults,
+        )?;
         Ok(Self {
-            capture: crate::audio_capture::Capture::silent(),
-            mic: None,
+            capture: crate::audio_capture::Capture::from_queue(speaker),
+            mic: options
+                .microphone
+                .then(|| crate::audio_mic::MicOutput::to_buffer(microphone)),
             messages: vec![
-                "Audio: PC sound and the microphone are not available on Windows in this build. The headset gets silence and a test beep."
+                "Audio: \"Unlink Virtual Audio Device\" appears in Windows while the headset is connected."
                     .to_owned(),
             ],
             switch: None,
             held: None,
+            usb: Some(usb),
             _devices: None,
         })
     }
 
     /// Call when a headset session starts: makes the headset devices the system defaults.
     pub fn connected(&mut self) -> Result<(), String> {
+        if let Some(usb) = &mut self.usb {
+            usb.attach();
+        }
         if self.held.is_some() {
             return Ok(());
         }
@@ -215,6 +242,9 @@ impl AudioSetup {
 
     /// Call when the session is over: puts the previous default devices back.
     pub fn disconnected(&mut self) {
+        if let Some(usb) = &mut self.usb {
+            usb.detach();
+        }
         self.held = None;
     }
 }

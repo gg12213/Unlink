@@ -50,9 +50,19 @@ fn execute(
         }
         Command::UsbAudio {
             no_mic,
+            keep_default_devices,
             tone,
             seconds,
-        } => crate::usb_audio_cmd::run(!no_mic, *tone, *seconds, out, err),
+        } => crate::usb_audio_cmd::run(
+            crate::audio_system::Options {
+                microphone: !no_mic,
+                switch_defaults: !keep_default_devices,
+            },
+            *tone,
+            *seconds,
+            out,
+            err,
+        ),
         Command::Setup { driver_dir } => {
             crate::setup::setup_command(driver_dir.as_deref(), out, err)
         }

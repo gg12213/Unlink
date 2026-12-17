@@ -75,13 +75,16 @@ pub struct SessionArgs {
     /// Take pictures from the SteamVR driver over the local link instead of a test source.
     #[arg(long, conflicts_with_all = ["test_image", "test_pattern"])]
     pub driver_link: bool,
-    /// Headset audio and microphone. Linux creates its devices with pactl. On Windows this
-    /// currently only sends silence and a test beep.
+    /// Headset audio and microphone, as PC audio devices that exist while the headset is
+    /// connected. Windows needs usbip-win2 (see `unlink setup`); Linux uses pactl.
     #[arg(long, conflicts_with = "test_tone")]
     pub audio: bool,
     /// With --audio: leave the microphone off.
     #[arg(long, requires = "audio")]
     pub no_mic: bool,
+    /// With --audio: do not make the headset's devices the default ones; pick them yourself.
+    #[arg(long, requires = "audio")]
+    pub keep_default_devices: bool,
     /// Ask the headset where its floor is (its play-area boundary) and give that height to the
     /// SteamVR driver. Not yet tried on a headset; if the headset does not answer, the fixed
     /// floor offset stays.
@@ -121,9 +124,12 @@ pub enum Command {
     /// Plug the virtual USB headset into Windows without a headset session, to test it.
     /// Prints the audio levels each second.
     UsbAudio {
-        /// Leave the microphone out: headphones only.
+        /// Do not take over the default recording device.
         #[arg(long)]
         no_mic: bool,
+        /// Do not take over the default playback or recording device.
+        #[arg(long)]
+        keep_default_devices: bool,
         /// Feed a 440 Hz tone to the microphone instead of silence.
         #[arg(long, conflicts_with = "no_mic")]
         tone: bool,
