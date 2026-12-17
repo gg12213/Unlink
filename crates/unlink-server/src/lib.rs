@@ -29,6 +29,8 @@ pub mod pairing_machine;
 pub mod setup;
 pub mod supervisor;
 pub mod trust;
+pub mod usb_audio;
+pub mod usb_audio_cmd;
 
 use std::process::ExitCode;
 

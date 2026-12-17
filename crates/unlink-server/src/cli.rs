@@ -118,6 +118,19 @@ pub enum Command {
     /// Check that this PC has what Unlink needs (audio devices, SteamVR, the driver, a pairing).
     /// Changes nothing.
     Doctor,
+    /// Plug the virtual USB headset into Windows without a headset session, to test it.
+    /// Prints the audio levels each second.
+    UsbAudio {
+        /// Leave the microphone out: headphones only.
+        #[arg(long)]
+        no_mic: bool,
+        /// Feed a 440 Hz tone to the microphone instead of silence.
+        #[arg(long, conflicts_with = "no_mic")]
+        tone: bool,
+        /// Detach and exit after this many seconds (default: until Ctrl-C).
+        #[arg(long)]
+        seconds: Option<u64>,
+    },
     /// Install what `doctor` found missing (Windows). Shows the plan and asks first.
     Setup {
         /// Folder of the Unlink SteamVR driver to register (contains driver.vrdrivermanifest).

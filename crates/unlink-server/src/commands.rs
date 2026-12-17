@@ -48,6 +48,11 @@ fn execute(
                 .map_err(|e| e.to_string());
             crate::setup::doctor_command(stored, out, err)
         }
+        Command::UsbAudio {
+            no_mic,
+            tone,
+            seconds,
+        } => crate::usb_audio_cmd::run(!no_mic, *tone, *seconds, out, err),
         Command::Setup { driver_dir } => {
             crate::setup::setup_command(driver_dir.as_deref(), out, err)
         }
@@ -75,6 +80,7 @@ fn execute(
                 | Command::Forget
                 | Command::Doctor
                 | Command::Setup { .. }
+                | Command::UsbAudio { .. }
                 | Command::InspectFrames { .. }
                 | Command::Advertise { .. } => {
                     unreachable!("handled above")
